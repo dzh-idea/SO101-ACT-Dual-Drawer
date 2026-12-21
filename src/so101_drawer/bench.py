@@ -41,7 +41,8 @@ class Bench:
         self.t += 1_000_000
         return self.request.copy(), round(self.request[4] * 4095 / 360 + 2047.5)
 
-    def quantize(self, values):
+    @staticmethod
+    def quantize(values):
         return [wrist_deg(round(x * 4095 / 360 + 2047.5)) for x in values[:5]] + [round(values[-1], 1)]
 
     def send(self, values):
@@ -51,27 +52,34 @@ class Bench:
         return values.copy()
 
 
-def simulate(root: Path, limits: Limits, task: str, frames: int = 12):
+def simulate(root: Path, limits: Limits, task: str, frames: int = 12, episodes: int = 1):
     from .data import Store
 
-    if not 1 <= frames <= 300:
-        raise ValueError("choose 1 to 300 mock frames")
+    if not 1 <= frames <= 300 or not 1 <= episodes <= 32:
+        raise ValueError("choose 1 to 32 mock episodes of 1 to 300 frames")
     root.mkdir(parents=True, exist_ok=False)
-    rig = Bench()
-    session = Session(rig, limits, clock=rig.clock)
-    store = Store(root, fps=rig.fps, width=rig.width, height=rig.height, task=task, source="mock")
-    ep = store.begin()
-    try:
-        for _ in range(frames):
-            session.step(ep)
-        ep.save()
-    finally:
-        session.close()
-    result = store.check()
-    rows = [row for row, _ in store.frames(0)]
-    if not (rows[0]["raw"] != rows[0]["action"] and [r["action"] for r in rows] == rig.commands):
-        raise AssertionError("saved target mismatch")
-    return result
+    store = Store(root, fps=Bench.fps, width=Bench.width, height=Bench.height, task=task, source="mock")
+    for index in range(episodes):
+        rig = Bench()
+        if index:
+            # Vary leader inputs only. The feedback and labels come from Session.
+            sign = -1 if index % 2 else 1
+            rig.request[0] = (index * 5) % 13 - 6
+            rig.request[2] = sign * (8 + index % 11)
+            rig.request[4] = wrist_deg(2048 + sign * (20 + index))
+            rig.request[5] = 50 + sign * (5 + index % 7)
+        session = Session(rig, limits, clock=rig.clock)
+        ep = store.begin()
+        try:
+            for _ in range(frames):
+                session.step(ep)
+            ep.save()
+        finally:
+            session.close()
+        rows = [row for row, _ in store.frames(index)]
+        if not (rows[0]["raw"] != rows[0]["action"] and [r["action"] for r in rows] == rig.commands):
+            raise AssertionError("saved target mismatch")
+    return store.check()
 
 
 def elbow():

@@ -18,6 +18,7 @@ from .act_contract import (
     digest,
     read_dataset,
     read_json,
+    timing_version,
     validate_contract,
 )
 from .schema import IMAGE_KEY, JOINTS, UNITS
@@ -209,7 +210,7 @@ def _hashes(folder):
 
 
 def _load(checkpoint, manifest, device):
-    _runtime(device)
+    torch = _runtime(device)
     import draccus
     from lerobot.policies.act.configuration_act import ACTConfig
     from lerobot.policies.act.modeling_act import ACTPolicy
@@ -220,9 +221,13 @@ def _load(checkpoint, manifest, device):
     raw = read_json(directory / "config.json")
     if raw.pop("type") != "act":
         raise ValueError("Expected ACT")
+    if raw.get("normalization_mapping") != dict.fromkeys(("VISUAL", "STATE", "ACTION"), "MEAN_STD"):
+        raise ValueError("Expected ACT mean and standard deviation normalization")
     raw.update(device=device, pretrained_backbone_weights=None, push_to_hub=False)
     cfg = draccus.decode(ACTConfig, raw)
     plan = Plan(**manifest["plan"])
+    if type(manifest.get("step")) is not int or not 1 <= manifest["step"] <= plan.steps:
+        raise ValueError("Invalid ACT checkpoint step")
     if (
         (cfg.input_features, cfg.output_features) != _features(manifest["recording"])
         or cfg.chunk_size != plan.chunk_size
@@ -232,6 +237,8 @@ def _load(checkpoint, manifest, device):
         raise ValueError("ACT input/output or chunk configuration mismatch")
     pre, post = _processors(directory, cfg)
     policy = ACTPolicy.from_pretrained(directory, config=cfg, local_files_only=True, strict=True)
+    if any(not torch.isfinite(t).all() for t in policy.state_dict().values() if t.is_floating_point()):
+        raise ValueError("Non-finite ACT parameters or buffers")
     return policy, pre, post
 
 
@@ -274,6 +281,7 @@ def train(root: Path, run: Path, plan: Plan, *, resume: Path | None = None) -> P
         lerobot=VERSION,
         recording=recording,
         data_sha256=data_version(root),
+        timing_sha256=timing_version(root),
         split=split,
         plan=asdict(plan),
     )
@@ -281,6 +289,9 @@ def train(root: Path, run: Path, plan: Plan, *, resume: Path | None = None) -> P
     if resume is not None:
         old = read_json(resume / "manifest.json")
         for key, value in manifest.items():
+            if key == "timing_sha256" and key not in old:
+                # Older models predate the timing digest. The entire journal was revalidated above.
+                continue
             if key == "plan":
                 value = dict(value, steps=old[key]["steps"])
             if old[key] != value:
@@ -346,7 +357,15 @@ class Runner:
     """Stateful ACT. The public constructor is the hardware path and rejects mock models."""
 
     def __init__(
-        self, checkpoint: Path, *, fps: int, width: int, height: int, device: str, _offline=False
+        self,
+        checkpoint: Path,
+        *,
+        fps: int,
+        width: int,
+        height: int,
+        device: str,
+        binding=None,
+        _offline=False,
     ):
         manifest = read_json(checkpoint / "manifest.json")
         recording = manifest["recording"]
@@ -355,6 +374,8 @@ class Runner:
             raise ValueError("Synthetic smoke models are not deployable")
         if (fps, width, height) != (recording["fps"], recording["width"], recording["height"]):
             raise ValueError("Camera geometry or control frequency mismatch")
+        if not _offline and (not binding or binding != recording.get("binding")):
+            raise ValueError("Checkpoint lacks a matching follower calibration and camera binding")
         self.task = recording["task"]
         self.height, self.width = height, width
         self.policy, self.pre, self.post = _load(checkpoint, manifest, device)
@@ -400,6 +421,10 @@ def _offline_runner(checkpoint, recording, device):
 
 def _predictions(root, runner, recording, episode, last=None):
     """Chronological, reset at each episode. Share the deployment action queue."""
+    import torch
+
+    from .data import _vector
+
     runner.reset()
     ds = _dataset(root, [episode], 1, recording["fps"])
     if not len(ds) or (last is not None and not 0 <= last < len(ds)):
@@ -410,9 +435,20 @@ def _predictions(root, runner, recording, episode, last=None):
             "task"
         ] != runner.task:
             raise ValueError("Episode/frame/task mismatch")
-        rgb = (sample[IMAGE_KEY].permute(1, 2, 0) * 255).round().byte().numpy().tobytes()
-        action = runner.predict(rgb, sample[STATE].tolist())
-        yield action, sample[ACTION][0].tolist()
+        # Validate before byte conversion, which would hide NaNs and wrap bad pixels.
+        image = sample[IMAGE_KEY]
+        if (
+            tuple(image.shape) != (3, runner.height, runner.width)
+            or not torch.isfinite(image).all()
+            or image.min() < 0
+            or image.max() > 1
+        ):
+            raise ValueError("Expected a finite RGB observation with values in [0,1]")
+        state, target = sample[STATE].tolist(), sample[ACTION][0].tolist()
+        _vector(state)
+        _vector(target)
+        rgb = (image.permute(1, 2, 0) * 255).round().byte().numpy().tobytes()
+        yield runner.predict(rgb, state), target
 
 
 def infer(root: Path, checkpoint: Path, episode: int, frame: int, device="cpu"):
@@ -426,6 +462,10 @@ def infer(root: Path, checkpoint: Path, episode: int, frame: int, device="cpu"):
     for prediction in _predictions(root, runner, recording, episode, frame):
         action, target = prediction
     return {
+        "source": recording["source"],
+        "comparison": "offline_prediction_vs_sent_target",
+        "joints": list(JOINTS),
+        "units": list(UNITS),
         "episode": episode,
         "frame": frame,
         "prediction": action,
@@ -433,10 +473,8 @@ def infer(root: Path, checkpoint: Path, episode: int, frame: int, device="cpu"):
     }
 
 
-def evaluate(root: Path, checkpoint: Path, device="cpu"):
-    """Score the saved holdout only. Errors are in physical joint units."""
-    import numpy as np
-
+def holdout(root: Path, checkpoint: Path, *, require_timing=False):
+    """Check the exact recording and split before reading any holdout observations."""
     recording, episodes = read_dataset(root)
     manifest = read_json(checkpoint / "manifest.json")
     split = Plan(**manifest["plan"]).split(episodes)
@@ -444,10 +482,20 @@ def evaluate(root: Path, checkpoint: Path, device="cpu"):
         raise ValueError("Validation split or recording contract mismatch")
     if data_version(root) != manifest["data_sha256"]:
         raise ValueError("Holdout data_sha256 differs from training")
+    if require_timing and manifest.get("timing_sha256") != timing_version(root):
+        raise ValueError("No matching timing digest for a clocked replay")
+    return recording, split["validation"]
+
+
+def evaluate(root: Path, checkpoint: Path, device="cpu"):
+    """Score the saved holdout only. Errors are in physical joint units."""
+    import numpy as np
+
+    recording, validation = holdout(root, checkpoint)
     runner = _offline_runner(checkpoint, recording, device)
     total = np.zeros((2, len(JOINTS)), dtype=np.float64)
     frames = 0
-    for episode in split["validation"]:
+    for episode in validation:
         for predicted, target in _predictions(root, runner, recording, episode):
             # Wrist uses single-turn absolute degrees; never fold a wrap into a small error.
             error = np.asarray(predicted, dtype=np.float64) - target
@@ -461,7 +509,7 @@ def evaluate(root: Path, checkpoint: Path, device="cpu"):
     return {
         "source": recording["source"],
         "comparison": "offline_prediction_vs_sent_target",
-        "episodes": split["validation"],
+        "episodes": validation,
         "frames": frames,
         "joints": {
             joint: dict(
@@ -475,7 +523,7 @@ def evaluate(root: Path, checkpoint: Path, device="cpu"):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="operation", required=True)
-    for command in ("train", "resume", "infer", "evaluate"):
+    for command in ("train", "resume", "infer", "evaluate", "dry-run"):
         p = commands.add_parser(command)
         p.add_argument("dataset", type=Path)
         if command != "train":
@@ -491,11 +539,27 @@ def main(argv=None):
             if command == "infer":
                 p.add_argument("--episode", type=int, default=0)
                 p.add_argument("--frame", type=int, default=0)
+            if command == "dry-run":
+                p.add_argument("--limits", type=Path, required=True)
+                p.add_argument(
+                    "--trace", type=Path, required=True, help="New private JSONL command trace"
+                )
+                p.add_argument(
+                    "--hardware", type=Path, help="Local calibration files only for physical recordings"
+                )
     args = parser.parse_args(argv)
-    if args.operation in ("evaluate", "infer"):
+    if args.operation in ("evaluate", "infer", "dry-run"):
         # LeRobot prints a checkpoint banner. Keep stdout a single JSON value.
         with redirect_stdout(sys.stderr):
-            if args.operation == "evaluate":
+            if args.operation == "dry-run":
+                from .replay_control import run
+
+                recording, validation = holdout(args.dataset, args.checkpoint, require_timing=True)
+                runner = _offline_runner(args.checkpoint, recording, args.device)
+                result = run(
+                    args.dataset, recording, validation, runner, args.limits, args.trace, args.hardware
+                )
+            elif args.operation == "evaluate":
                 result = evaluate(args.dataset, args.checkpoint, args.device)
             else:
                 result = infer(args.dataset, args.checkpoint, args.episode, args.frame, args.device)

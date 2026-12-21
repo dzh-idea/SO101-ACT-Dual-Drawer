@@ -83,6 +83,45 @@ def test_reject_camera_or_frequency_before_model_load(tmp_path):
             Runner(tmp_path, fps=fps, width=width, height=64, device="cpu")
 
 
+@pytest.mark.parametrize("trusted", [None, "a" * 64])
+def test_reject_unbound_or_mismatched_model(tmp_path, trusted):
+    manifest = dict(recording=dict(RECORDING, binding=trusted), plan={"tiny": False})
+    (tmp_path / "manifest.json").write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="binding"):
+        Runner(tmp_path, fps=30, width=64, height=64, device="cpu", binding="b" * 64)
+
+
+@pytest.mark.integration
+def test_corrupt_observation_rejected_before_policy(monkeypatch):
+    torch = pytest.importorskip("torch")
+    from so101_drawer import act
+    from types import SimpleNamespace
+
+    sample = {
+        "episode_index": torch.tensor(0),
+        "frame_index": torch.tensor(0),
+        "task": "test",
+        IMAGE_KEY: torch.zeros((3, 64, 64)),
+        "observation.state": torch.zeros(6),
+        "action": torch.zeros((1, 6)),
+    }
+    monkeypatch.setattr(act, "_dataset", lambda *args: [sample])
+    runner = SimpleNamespace(
+        reset=lambda: None,
+        task="test",
+        width=64,
+        height=64,
+        predict=lambda *args: pytest.fail("must not infer on invalid inputs"),
+    )
+    sample[IMAGE_KEY][1, 0, 0] = torch.nan
+    with pytest.raises(ValueError, match="finite RGB"):
+        next(act._predictions(None, runner, RECORDING, 0))
+    sample[IMAGE_KEY].zero_()
+    sample["observation.state"][5] = 101
+    with pytest.raises(ValueError, match="gripper"):
+        next(act._predictions(None, runner, RECORDING, 0))
+
+
 @pytest.mark.integration
 def test_real_act_cpu_smoke(monkeypatch):
     """One update and one resumed update on generated images, never a deployment."""
@@ -108,20 +147,16 @@ def test_real_act_cpu_smoke(monkeypatch):
         tail = _dataset(data, [0, 2], 3, 30)[4]
         assert tail["action_is_pad"].tolist() == [False, True, True]
         assert tail["action"][:, 0].tolist() == [0, 0, 0]  # never includes the next episode
-        plan = replace(
-            BASE,
-            steps=1,
-            chunk_size=3,
-            n_action_steps=2,
-            batch_size=2,
-            workers=0,
-            tiny=True,
-            seed=7,
-            device="cpu",
-        )
+        plan = Plan(**read_json(EXAMPLE.with_name("act.cpu.example.json")))
+        assert plan.device == "cpu" and plan.tiny and plan.steps == 1
         checkpoint = train(data, tmp_path / "train", plan)
         manifest = read_json(checkpoint / "manifest.json")
         assert manifest["step"] == 1 and manifest["split"] == plan.split(3)
+        from so101_drawer.act import _load
+
+        for invalid in (0, -1, True, 2):
+            with pytest.raises(ValueError, match="checkpoint step"):
+                _load(checkpoint, dict(manifest, step=invalid), "cpu")
         assert math.isfinite(read_json(tmp_path / "train" / "metrics.jsonl")["loss"])
         kwargs = dict(fps=30, width=64, height=64, device="cpu")
         with pytest.raises(ValueError, match="Synthetic"):
@@ -143,7 +178,10 @@ def test_real_act_cpu_smoke(monkeypatch):
             runner.predict(b"", row["state"])
         assert not runner.policy._action_queue
         assert runner.predict(rgb, row["state"]) == pytest.approx(first)
-        assert infer(data, checkpoint, 0, 0)["prediction"] == pytest.approx(first)
+        result = infer(data, checkpoint, 0, 0)
+        assert result["prediction"] == pytest.approx(first)
+        assert result["source"] == "mock"
+        assert result["joints"] == list(JOINTS) and result["units"] == list(UNITS)
         runner.reset()
         assert not runner.policy._action_queue
 

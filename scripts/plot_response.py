@@ -36,7 +36,8 @@ def plot(folder: Path):
         ET.SubElement(svg, "path", d=f"M{x1} {y1} L{x2} {y2}", stroke=color, **{"stroke-width": str(w)})
 
     label(32, 36, "Elbow tracking", 23, True)
-    label(32, 60, "Synthetic response at 30 Hz  /  degrees", 15)
+    label(32, 60, "Synthetic response at 30 Hz", 15)
+    label(64, 86, "Elbow angle (deg)", 14, True)
     for val in range(-12, 37, 12):
         y = 250 - val * 4
         line(64, y, 928, y)
@@ -57,10 +58,15 @@ def plot(folder: Path):
         if key == "request_deg":
             style["stroke-dasharray"] = "6 5"
         ET.SubElement(svg, "polyline", points=points, stroke=color, fill="none", **style)
-        line(x, 46, x + 30, 46, color, 3)
+        if key == "request_deg":
+            for start in (x, x + 11, x + 22):
+                line(start, 46, start + 6, 46, color, 3)
+        else:
+            line(x, 46, x + 30, 46, color, 3)
         label(x + 40, 51, title, 16, True)
     with (folder / "response.svg").open("xb") as f:
         ET.ElementTree(svg).write(f, encoding="utf-8")
+        f.write(b"\n")
 
 
 if __name__ == "__main__":

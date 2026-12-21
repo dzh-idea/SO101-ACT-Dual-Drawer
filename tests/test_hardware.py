@@ -84,6 +84,41 @@ def test_usb_binding(local):
         match_port(cfg, [port])
 
 
+@pytest.mark.parametrize("change", ["camera", "wrist", "calibration"])
+def test_capture_and_prediction_require_same_binding(local, change):
+    from so101_drawer.replay_control import RecordedRig
+
+    initial = hw.Rig(local, leader=True)
+    assert initial.binding == hw.Rig(local, leader=False).binding
+    recording = dict(
+        fps=initial.fps,
+        width=initial.width,
+        height=initial.height,
+        source="leader",
+        binding=initial.binding,
+    )
+    offline = RecordedRig(recording, local)
+    assert offline.ranges == initial.ranges
+    assert offline.quantize([0.01, 0.0, -1.0, 0, 2.0, 2.34]) == initial.quantize(
+        [0.01, 0.0, -1.0, 0, 2.0, 2.34]
+    )
+    config = hw.read_json(local)
+    if change == "camera":
+        config["camera"]["serial_number_or_name"] = "0001"
+    elif change == "wrist":
+        config["follower"]["wrist_limit_deg"] -= 1
+    else:
+        path = calibration_path(arms(local)["follower"])
+        mapping = hw.read_json(path)
+        mapping["shoulder_pan"]["homing_offset"] += 1
+        path.write_text(json.dumps(mapping))
+        config["follower"]["calibration_sha256"] = sha256(path.read_bytes()).hexdigest()
+    local.write_text(json.dumps(config))
+    assert hw.Rig(local, leader=False).binding != initial.binding
+    with pytest.raises(ValueError, match="binding"):
+        RecordedRig(recording, local)
+
+
 @pytest.mark.parametrize(
     "key,value",
     [
@@ -288,6 +323,31 @@ def test_atomic_frame(local):
     assert camera.read()[0] == sample
     with pytest.raises(TimeoutError):
         camera.read(timeout=0)
+
+
+def test_closed_camera_never_returns_cached_frame(local):
+    camera = D435(hw.read_json(local)["camera"])
+    camera.latest = ((b"rgb", 1, 0, 0.0, "hardware_clock"), None)
+    camera.pipe = SimpleNamespace(stop=lambda: None)
+    camera.__exit__()
+    with pytest.raises(RuntimeError, match="stopped"):
+        camera.read(timeout=0)
+
+
+def test_shutdown_joins_receiver_even_if_camera_driver_fails(local):
+    camera = D435(hw.read_json(local)["camera"])
+    joined = []
+
+    def fail():
+        raise RuntimeError("USB disconnected")
+
+    camera.pipe = SimpleNamespace(stop=fail)
+    camera.thread = SimpleNamespace(
+        is_alive=lambda: not joined, join=lambda timeout: joined.append(timeout)
+    )
+    with pytest.raises(RuntimeError, match="USB disconnected"):
+        camera.__exit__()
+    assert joined == [2]
 
 
 @pytest.mark.integration

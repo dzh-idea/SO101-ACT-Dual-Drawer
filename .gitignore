@@ -2,6 +2,8 @@
 private/
 episode-*/
 .pending-*/
+.curating-*/
+selection.json
 *.rgb
 *.ppm
 recording.json
@@ -52,6 +54,7 @@ references/upstream/
 # Only sanitized examples are tracked
 configs/*
 !configs/*.example.json
+!configs/*.example.csv
 .venv*/
 venv/
 __pycache__/
@@ -65,3 +68,15 @@ dist/
 .vscode/
 .idea/
 .DS_Store
+
+# Offline build, preview, trial and model output
+*.whl
+*.tar.gz
+*.log.*
+*.ffconcat
+*.onnx.data
+.pyre/
+.mypy_cache/
+htmlcov/
+Thumbs.db
+*.egg

@@ -89,10 +89,12 @@ class D435:
     def read(self, timeout=0.5):
         with self.changed:
             ready = self.changed.wait_for(
-                lambda: self.error or (self.latest and self.latest[0][1] != self.last_id),
+                lambda: self.stop.is_set()
+                or self.error
+                or (self.latest and self.latest[0][1] != self.last_id),
                 timeout=timeout,
             )
-            if self.error:
+            if self.stop.is_set() or self.error:
                 raise RuntimeError("D435 receiver stopped") from self.error
             if not ready:
                 raise TimeoutError("no new D435 frame")
@@ -100,10 +102,16 @@ class D435:
             return self.latest
 
     def __exit__(self, *_):
-        self.stop.set()
-        self.pipe.stop()
-        if hasattr(self, "thread") and self.thread.is_alive():
-            self.thread.join(timeout=2)
+        with self.changed:
+            self.stop.set()
+            self.changed.notify_all()
+        try:
+            self.pipe.stop()
+        finally:
+            if hasattr(self, "thread") and self.thread.is_alive():
+                self.thread.join(timeout=2)
+                if self.thread.is_alive():
+                    raise TimeoutError("D435 receiver did not terminate")
 
 
 def _render(camera):

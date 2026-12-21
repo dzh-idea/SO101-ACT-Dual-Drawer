@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-import json
 import math
 from dataclasses import dataclass
 from pathlib import Path
 from time import monotonic_ns
 
-from .schema import JOINTS, UNITS
+from .schema import JOINTS, UNITS, read_json
 
 
 class Stop(RuntimeError):
@@ -42,7 +41,7 @@ class Limits:
 
     @classmethod
     def load(cls, path: Path):
-        c = json.loads(path.read_text(encoding="utf-8-sig"))
+        c = read_json(path)
         require(tuple(c["units"]) == UNITS, "expected degrees and gripper percent")
         fps = c["fps"]
         require(type(fps) is int and 1 <= fps <= 60, "invalid fps")
@@ -139,6 +138,9 @@ class Session:
             "invalid camera metadata",
         )
         require(device_ms is None or finite(device_ms), "invalid device time")
+        require(
+            domain is None or (isinstance(domain, str) and bool(domain.strip())), "invalid clock domain"
+        )
         if self.previous_frame:
             n, ts, ms, dom = self.previous_frame
             require(
@@ -151,6 +153,10 @@ class Session:
                 ),
                 "repeated/reversed frame or clock change",
             )
+            if self.policy is not None and number != n + 1:
+                # Never play a queued target for a camera frame we did not observe.
+                self.policy.reset()
+                row["policy_reset_after_gap"] = number - n - 1
         row.update(frame_number=number, image_ns=image_ns, device_ms=device_ms, clock_domain=domain)
         state, tick = hw.state()
         state_ns = self.clock()
@@ -158,6 +164,12 @@ class Session:
         row.update(state=state, state_ns=state_ns, measured_wrist_tick=tick)
         require(0 <= state_ns - image_ns <= c.pair, "stale or mispaired RGB")
         wrist_check(state[4], tick, self.measured_tick, c.margin)
+        for i, (low, high) in enumerate(hw.ranges):
+            require(low - 1e-7 <= state[i] <= high + 1e-7, f"{JOINTS[i]} outside calibrated range")
+            if self.previous_state is not None:
+                require(
+                    abs(state[i] - self.previous_state[i]) <= c.reject[i], f"{JOINTS[i]} feedback jump"
+                )
         if self.policy is None:
             raw, leader_tick = hw.leader()
             raw = vector(raw, "leader")
@@ -176,12 +188,10 @@ class Session:
         for i, (low, high) in enumerate(hw.ranges):
             x, y = state[i], raw[i]
             require(
-                low - 1e-7 <= x <= high + 1e-7 and low - 1e-7 <= y <= high + 1e-7,
+                low - 1e-7 <= y <= high + 1e-7,
                 f"{JOINTS[i]} outside calibrated range",
             )
             require(abs(y - x) <= c.reject[i], f"{JOINTS[i]} excessive tracking error")
-            if self.previous_state is not None:
-                require(abs(x - self.previous_state[i]) <= c.reject[i], f"{JOINTS[i]} feedback jump")
             previous = self.last[i] if self.last is not None else x
             a = max(low, x - c.relative[i], previous - c.step[i] * scale)
             b = min(high, x + c.relative[i], previous + c.step[i] * scale)
@@ -195,7 +205,7 @@ class Session:
             require(a - 1e-7 <= value <= b + 1e-7, f"{j} quantization outside limits")
         out_tick = round(command[4] * 4095 / 360 + 2047.5)
         wrist_check(command[4], out_tick, tick, c.margin)
-        row.update(requested=command, goal_wrist_tick=out_tick)
+        row.update(requested=command, goal_wrist_tick=out_tick, bounds=bounds)
         before = self.clock()
         require(0 <= before - image_ns <= c.age, "image expired during inference")
         require(self.last_ns is None or before - self.last_ns <= c.period, "send timeout")

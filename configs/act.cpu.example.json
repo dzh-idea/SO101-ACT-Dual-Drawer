@@ -1,0 +1,14 @@
+{
+  "device": "cpu",
+  "seed": 7,
+  "validation_fraction": 0.1,
+  "batch_size": 2,
+  "steps": 1,
+  "save_every": 1,
+  "workers": 0,
+  "learning_rate": 0.00001,
+  "chunk_size": 3,
+  "n_action_steps": 2,
+  "temporal_ensemble_coeff": null,
+  "tiny": true
+}

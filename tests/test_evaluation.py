@@ -8,7 +8,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_template_is_blank():
-    assert score(ROOT / "reports/evaluation.template.csv") == dict(
+    assert score(ROOT / "configs/evaluation.example.csv") == dict(
         layouts=0, attempts=0, successes=0, unresolved=0, success_percent=None
     )
 

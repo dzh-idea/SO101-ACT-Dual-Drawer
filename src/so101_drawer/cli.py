@@ -67,6 +67,9 @@ def main(argv=None):
             p.add_argument("root", type=Path)
         if mode == "simulate":
             p.add_argument("--frames", type=int, default=12)
+            p.add_argument(
+                "--episodes", type=int, default=1, help="Independent synthetic command traces"
+            )
             continue
         p.add_argument("--live", action="store_true", help="requires additional on-site confirmation")
         p.add_argument("--hardware", type=Path, required=True)
@@ -94,7 +97,9 @@ def main(argv=None):
         if args.mode == "compare":
             result = bench.compare(limits, args.output)
         elif args.mode == "simulate":
-            result = bench.simulate(args.root, limits, task_description(args.task), args.frames)
+            result = bench.simulate(
+                args.root, limits, task_description(args.task), args.frames, args.episodes
+            )
         else:
             from .live import run
 

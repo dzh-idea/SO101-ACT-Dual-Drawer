@@ -1,13 +1,12 @@
 """CPU-only metadata checks shared by ACT training, replay and deployment."""
 
 import hashlib
-import json
 import math
 import random
 from dataclasses import dataclass
 from pathlib import Path
 
-from .schema import IMAGE_KEY, JOINTS, UNITS
+from .schema import IMAGE_KEY, JOINTS, UNITS, read_json
 
 STATE, ACTION = "observation.state", "action"
 VERSION = "0.5.1"
@@ -72,10 +71,6 @@ class Plan:
         return {"train": sorted(ids[n:]), "validation": sorted(ids[:n])}
 
 
-def read_json(path: Path):
-    return json.loads(path.read_text(encoding="utf-8"))
-
-
 def digest(path: Path):
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
@@ -95,6 +90,15 @@ def data_version(root: Path) -> str:
         )
     for path in paths:
         revision.update(path.relative_to(root).as_posix().encode() + b"\0")
+        revision.update(digest(path).encode())
+    return revision.hexdigest()
+
+
+def timing_version(root: Path) -> str:
+    """Also bind host timing, frame IDs and wrist diagnostics used by the replay controller."""
+    revision = hashlib.sha256()
+    for path in sorted((root / "diagnostics").glob("*.json*")):
+        revision.update(path.name.encode() + b"\0")
         revision.update(digest(path).encode())
     return revision.hexdigest()
 

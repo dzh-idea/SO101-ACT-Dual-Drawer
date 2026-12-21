@@ -1,98 +1,113 @@
-# SO-101 · Two-drawer manipulation with ACT
+# Learning a two-drawer task with SO-101 and ACT
 
-[简体中文](README.zh-CN.md) · [Test results](reports/acceptance.md) · [Hardware](docs/hardware.md) · [Data format](docs/data.md) · [Policy training](docs/act.md)
+One SO-101 arm places two objects in separate drawers and pushes both drawers closed in sequence. During demonstrations, an operator moves a second arm as the leader. During autonomous trials, the follower takes its commands from an Action Chunking with Transformers (ACT) policy that sees a RealSense D435 color image and six joint positions.
 
-A single SO-101 follower must place two objects in their assigned drawers and then push the drawers closed in order. A human moves the red leader arm during demonstrations. At inference time, an Action Chunking with Transformers (ACT) policy takes over, using front-facing RealSense D435 RGB images and the yellow follower's joint state.
+**My role.** I co-led the two-person project at the Robotics Innovation Center, Beijing University of Chemical Technology. I worked on calibration, joint-space teleoperation, synchronized recording, ACT training and deployment. I tuned the command limits and tested wrist wraparound offline.
 
-```mermaid
-flowchart LR
-    Leader[Leader during recording] --> Guard[Joint limits and wrist checks]
-    Policy[ACT during deployment] --> Guard
-    Guard --> Goal[Quantized goal]
-    Goal --> Arm[SO-101 follower]
-    Arm -->|Joint feedback| Guard
-    Arm -->|Goal register readback| Log[Episode journal]
-    RGB[D435 RGB and host timestamps] --> Log
-    Log --> Data[LeRobot v3 dataset]
-    Data --> Train[ACT training]
-    Train --> Policy
-```
+**Original hardware experiment · November–December 2026.** We collected 120 synchronized demonstrations, trained ACT on an RTX 4090 and completed the full task in **9 of 10 trials**, one per starting arrangement. The original policy, recordings, calibration and trial logs are private. This repository reconstructs the software and provides separate, reproducible CPU experiments.
 
-## Results
+[Run the controller](#quick-start) · [Train and replay ACT](docs/replay.md) · [Hardware setup](docs/hardware.md) · [Trial protocol](docs/workstation.md) · [中文指南](README.zh-CN.md)
 
-| Experiment | Observations |
-| --- | --- |
-| Original hardware project | 120 demonstrations, ACT training on an RTX 4090 and deployment on the follower. **9 of 10 full tasks succeeded** across ten initial object arrangements, one trial each. |
-| Offline reproduction | **131 software tests passed** on Windows x64. The 125 base tests cover control, capture, fault handling and scoring. Six integration tests exercise LeRobot 0.5.1, video codecs, SDK classes and a small CPU training run. |
-| Held-out evaluation | A separate installed-package check trained for two optimization steps on synthetic data and evaluated two held-out episodes, ten frames in total. It checked per-joint error metrics and episode separation. |
+## Which action should ACT learn?
 
-The hardware result is the author's record of the original project. This implementation uses synthetic inputs for offline verification. The historical episodes, calibration, trial logs and trained checkpoint are outside this repository. The tests do not reproduce the hardware success rate.
+A human can move the leader farther in one frame than the follower should travel. Recording the raw request would teach the policy to repeat a command the controller had to change. The recorder stores the request, measured state and quantized goal separately. **The action label is the goal read back from the follower's register.** Subsequent position measurements show how the mechanism responded.
+
+![Simulated elbow commands stay within the admissible range when the ACT prediction changes abruptly](docs/assets/replay.png)
+
+*CPU simulation, one held-out episode.* At 100 ms the raw elbow prediction jumps by about 11°. The controller limits the largest command step in this trace to 1.93°. The green band combines joint travel, measured-position error and step limits. [Replay the animation and regenerate the plot](docs/replay.md).
 
 ## Quick start
+
+From a checkout, run the first check with Python 3.12 or later. It uses the standard library and synthetic observations. If pytest is installed, it also runs the base tests.
 
 ```bash
 git clone https://github.com/dzh-idea/SO101-ACT-Dual-Drawer.git
 cd SO101-ACT-Dual-Drawer
-```
-
-Run from the repository root. The smoke check needs Python 3.12+ and no external packages. It records a simulated 12-frame episode, validates and replays it, compares two control limits and checks that the scoring template is empty.
-
-```bash
 python scripts/verify.py
 ```
 
-For the 125 base tests and a fresh control plot, use an isolated environment. These commands do not open a camera or a servo port.
+Expect a 12-frame recording, matching playback, wrist fault checks and a final `PASS | offline smoke only` line. The check requires no network after cloning and opens no devices.
 
-```bash
-python3.12 -m venv .venv
-source .venv/bin/activate
-python -m pip install -e '.[test]'
-python scripts/verify.py
-drawer compare --output private/analysis-01
-python scripts/plot_response.py private/analysis-01
-drawer score reports/evaluation.template.csv
-```
+### Run ACT on a CPU
 
-Open `private/analysis-01/response.svg` to see the comparison. Pick a new output directory for subsequent runs.
-
-<details>
-<summary>Windows PowerShell · full offline suite with LeRobot and CPU training</summary>
-
-Use CPython 3.12 x64. The first installation requires a package index or a mirror. The verification script disables online model access, experiment tracking and GPU use during the tests.
+Use 64-bit CPython 3.12 on Windows. From the project root in PowerShell, install the [pinned environment](requirements-windows.lock) from a package index or local mirror.
 
 ```powershell
-py -3.12 -m venv .venv
-& .\.venv\Scripts\python.exe -m pip install -r requirements-windows.lock
-& .\.venv\Scripts\python.exe -m pip install --no-deps -e .
-& .\.venv\Scripts\python.exe scripts/verify.py --full
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements-windows.lock
+python -m pip install --no-deps .
+python -m pip check
+drawer doctor
+python scripts/verify.py --full
 ```
 
-The suite checks LeRobotDataset image and H.264 round trips, ACT optimization, checkpoint save and reload, inference and resume. For deep paths, set `SO101_TEST_CACHE` to a short writable directory if Windows reports error 206.
+If PowerShell blocks activation, skip that line and call `.\.venv\Scripts\python.exe` and `.\.venv\Scripts\drawer.exe` directly for subsequent commands.
 
-</details>
+This checks LeRobot 0.5.1, PyTorch 2.9.1, dataset conversion, checkpoint loading, action queues, temporal ensembling and the control loop. It imports the SDK bindings without opening a camera or bus. [The offline workflow](.github/workflows/offline.yml) runs base checks on Linux and the full CPU suite on Windows.
 
-## Why track three joint values?
+To see predictions flow through the controller, use fresh output directories. The short run trains a reduced ACT network for 64 updates on synthetic data.
 
-A requested angle can change before it reaches the motor. The [controller](src/so101_drawer/control.py) limits the goal relative to the measured position and limits its step from the last sent goal. It then converts the goal into encoder ticks and checks the result again.
+```powershell
+$env:OMP_NUM_THREADS = "2"
+$env:MKL_NUM_THREADS = "2"
+$env:HF_DATASETS_CACHE = ".cache/ds"
+drawer simulate private/demo --episodes 8 --frames 24
+python -m so101_drawer.data export private/demo private/v3
+python -m so101_drawer.act train private/v3 private/act --config configs/act.replay.example.json
+python -m so101_drawer.act dry-run private/v3 private/act/checkpoints/000064 --limits configs/control.example.json --trace private/early.jsonl
+```
 
-For new recordings, the training label is the goal verified by register readback. The raw request and measured joint position are kept separately. Readback confirms the goal register value. A later observation is needed to establish physical motion.
+Check for `"source": "mock"`, 24 held-out frames, zero robot commands and `"task_success": null`. [Resume to 512 updates](docs/replay.md) to reproduce the figure. A short checkout path helps avoid Windows path limits. Set `SO101_TEST_CACHE` to a short writable directory if needed.
 
-![Synthetic elbow step responses at 30 Hz for 3-degree and 15-degree relative position limits](reports/offline/response.svg)
+## How the parts fit together
 
-In this [synthetic comparison](reports/offline/summary.json), the first step reached 90% in 733 ms at 3° and 167 ms at 15°. The larger limit also increased the maximum step. The comparison isolates one limit by disabling the adjacent-goal cap and hardware quantization. **Do not transfer these limits to hardware.** The [wrist trace](reports/offline/wrist.csv) separately records blocked wraparound requests.
+```mermaid
+flowchart TD
+    L["SO-101 leader"] -->|Demonstration target| C["Shared controller<br/>Timing, travel, wrist and step checks"]
+    D["D435 RGB frame and timestamp"] --> C
+    S["Measured follower joints"] --> C
+    C -->|Quantized goal| B["Feetech bus"]
+    B --> F["SO-101 follower"]
+    F --> S
+    B -->|Goal readback| J["Demonstration journal"]
+    D --> J
+    S --> J
+    J --> V["Validation and LeRobot v3 export"]
+    V --> A["ACT training<br/>Episode split and normalization"]
+    A -->|Checkpoint| I["ACT inference"]
+    S --> I
+    D --> I
+    I -->|Six predicted targets| C
+    V -->|Offline holdout| R["Recorded observations and timing"]
+    R --> I
+    C -->|Dry run only| T["Simulated commands and trace"]
+```
 
-## From demonstration to evaluation
+A session uses either the leader or ACT. Dry runs substitute recorded observations and an in-memory command sink for the devices. Live control uses calibrated joint angles in degrees and gripper opening in percent. A discontinuity, stale sample or failed write verification stops the session.
 
-1. Configure the [workstation](docs/workstation.md) and [task mapping](configs/task.example.json). Object names, assignments and sequence are configurable.
-2. Bind each device in a private copy of the [hardware template](configs/hardware.example.json). Follow the [calibration guide](docs/hardware.md) and keep calibration, serial numbers and recordings outside version control.
-3. [Validate and export](docs/data.md) paired images, actions and feedback into a fresh LeRobot dataset.
-4. [Train ACT](docs/act.md) using episode-level splits and training-only statistics. Inspect held-out observations and reset the policy queue between episodes.
-5. Log every started attempt in a private copy of the [evaluation template](reports/evaluation.template.csv). A success requires both placements and both closures in order without intervention.
+## What the software experiments show
 
-Physical operation requires explicit opt-in and on-site confirmation. Keep an independent power cutoff available and support the arm against falling when torque is removed. A fault latches the session. The software does not automatically reconnect or return the arm to a pose.
+| Experiment | Observation | Scope |
+| --- | --- | --- |
+| [Controller and ACT](docs/replay.md) | On the same 24 frames, the elbow prediction RMSE fell from 15.40° at update 64 to 1.93° at update 512. | Synthetic controller traces, with one of eight episodes held out. |
+| [Public checkpoint replay](docs/replay.md#external-single-drawer-reference) | A separate trained ACT model produced six finite outputs for each of 244 paired two-camera observations. | A third-party single-drawer training episode. Its camera layout and units differ from this bench. |
+| [Wrist and command limits](docs/replay.md#command-limits) | Forward and reverse wrap, abrupt changes and boundary jitter trigger a latched stop. | Software fault injection and simulated encoder counts. |
 
-[Implementation map](docs/inventory.md) · [Upstream components and licenses](references/sources.md) · [Offline test details](reports/acceptance.md)
+The next hardware check is to verify the camera pose, servo calibration and control timing together before collecting new demonstrations. Physical success requires both placements and both closures in order, without intervention.
 
-## Rights
+## Engineering guide
 
-The original code is published for inspection without an open-source license. External dependencies and referenced projects retain their respective licenses.
+| Area | Implementation and setup |
+| --- | --- |
+| Recorded data | [Journal, curation and synchronization](docs/data.md) · [LeRobot adapter](src/so101_drawer/data_lerobot.py) |
+| Policy | [Training, resume and normalization](docs/act.md) · [ACT code](src/so101_drawer/act.py) |
+| Control | [Joint limits](src/so101_drawer/control.py) · [Recorded-time replay](src/so101_drawer/replay_control.py) · [Tests](tests) |
+| Bench setup | [Calibration and D435](docs/hardware.md) · [Hardware example](configs/hardware.example.json) · [Task order](configs/task.example.json) |
+| Workstation | [Linux setup, live sessions and scoring](docs/workstation.md) · [Control parameters](configs/control.example.json) |
+
+**Before any powered session**, support the arm and load, clear the workspace and keep an independent power cutoff within reach. Device commands require explicit opt-in and on-site confirmation. Torque release can let the arm fall. Software checks cannot guarantee a stop during a driver or USB failure.
+
+## Acknowledgments and terms
+
+This project uses [LeRobot](https://github.com/huggingface/lerobot/tree/v0.5.1) and its implementation of [ACT by Zhao et al.](https://arxiv.org/abs/2304.13705). [Third-party notices](THIRD_PARTY_NOTICES.md) cover dependencies and the optional external replay. No project-wide license is granted.

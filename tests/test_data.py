@@ -152,3 +152,61 @@ def test_publication_conflict_never_overwrites(tmp_path):
         b.save()
     b.discard()
     assert next(store.frames(0))[1] == bytes(12)
+
+
+def test_cli_fixture_and_replay_retain_provenance(tmp_path, capsys):
+    journal = tmp_path / "offline journal"
+    main(["fixture", str(journal)])
+    report = json.loads(capsys.readouterr().out)
+    assert report["source"] == "mock" and report["episodes"] == 3 and report["frames"] == 15
+    main(["replay", str(journal), "2"])
+    assert json.loads(capsys.readouterr().out) == {
+        "source": "mock",
+        "episode": 2,
+        "frames": 5,
+        "fps": 30,
+    }
+    with pytest.raises(FileExistsError):
+        main(["fixture", str(journal)])
+    assert check(journal) == report
+
+
+def test_duplicate_metadata_and_invalid_angles_rejected(tmp_path):
+    root = tmp_path / "stage"
+    store = _store(root)
+    ep = store.begin()
+    bad = _row()
+    bad["raw"][4] = 181
+    with pytest.raises(ValueError, match="angle"):
+        ep.append(bytes(12), bad)
+    ep.discard()
+    manifest = root / "recording.json"
+    manifest.write_text(manifest.read_text().replace('"fps": 30', '"fps": 60, "fps": 30'))
+    with pytest.raises(ValueError, match="duplicate"):
+        Store.open(root)
+
+
+@pytest.mark.parametrize("fault", ["wrist", "clock", "cadence"])
+def test_capture_consistency_guard(tmp_path, fault):
+    from pathlib import Path
+    from so101_drawer.bench import Bench
+    from so101_drawer.control import Session, Limits
+
+    limits = Limits.load(Path(__file__).parents[1] / "configs/control.example.json")
+    store = Store(tmp_path, fps=30, width=64, height=64, task="test", source="leader", binding="1" * 64)
+    draft = store.begin()
+    rig = Bench()
+    session = Session(rig, limits, clock=rig.clock)
+    session.step(draft)
+    row = session.step()
+    if fault == "wrist":
+        row["goal_wrist_tick"] += 1
+    elif fault == "clock":
+        row["device_ms"] = None
+    else:
+        for key in ("image_ns", "state_ns", "send_start_ns", "send_ns"):
+            row[key] += 100_000_000
+    with pytest.raises(ValueError):
+        draft.append(bytes(64 * 64 * 3), row)
+    draft.discard()
+    assert Store.open(tmp_path).count() == 0

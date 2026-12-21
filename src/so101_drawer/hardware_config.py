@@ -8,18 +8,7 @@ import os
 from pathlib import Path
 import re
 
-from .schema import JOINTS, IMAGE_KEY
-
-
-def _unique(items):
-    obj = dict(items)
-    if len(obj) != len(items):
-        raise ValueError("duplicate JSON key")
-    return obj
-
-
-def read_json(path):
-    return json.loads(Path(path).read_bytes(), object_pairs_hook=_unique)
+from .schema import JOINTS, IMAGE_KEY, read_json, unique_fields
 
 
 def _port_key(port):
@@ -83,6 +72,13 @@ def calibration_path(cfg):
     return cfg["calibration_dir"] / (cfg["id"] + ".json")
 
 
+def binding(follower, camera):
+    """Identify the observation and action convention without storing USB IDs in datasets."""
+    fields = {k: follower[k] for k in ("id", "calibration_sha256", "wrist_limit_deg")}
+    payload = json.dumps([fields, camera], sort_keys=True, separators=(",", ":"))
+    return sha256(payload.encode("utf-8")).hexdigest()
+
+
 @dataclass(frozen=True)
 class Axis:
     lo: int
@@ -142,7 +138,7 @@ class Mapping:
         blob = calibration_path(cfg).read_bytes()
         if sha256(blob).hexdigest() != cfg["calibration_sha256"]:
             raise ValueError("wrong calibration digest for arm")
-        self.calibration = json.loads(blob, object_pairs_hook=_unique)
+        self.calibration = json.loads(blob, object_pairs_hook=unique_fields)
         self.axes = axes(self.calibration)
         limit = cfg["wrist_limit_deg"]
         if type(limit) not in (int, float) or not 0 < limit <= 160:

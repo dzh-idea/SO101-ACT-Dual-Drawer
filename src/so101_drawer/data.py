@@ -7,10 +7,13 @@ import hashlib
 import json
 import math
 import os
+import re
+import sys
+from contextlib import redirect_stdout
 from pathlib import Path
 from tempfile import mkdtemp
 
-from .schema import IMAGE_KEY, JOINTS, UNITS
+from .schema import IMAGE_KEY, JOINTS, UNITS, read_json, unique_fields
 
 MANIFEST = "recording.json"
 DIAGNOSTICS = "frames.jsonl"
@@ -18,7 +21,7 @@ RGB = "frames.rgb"
 
 
 def _read(path):
-    return json.loads(path.read_text(encoding="utf-8"))
+    return read_json(path)
 
 
 def _write(path, obj):
@@ -26,11 +29,15 @@ def _write(path, obj):
         json.dump(obj, f, ensure_ascii=False, allow_nan=False, indent=2)
 
 
-def _manifest(fps, width, height, task, source):
+def _manifest(fps, width, height, task, source, binding=None):
     if any(type(n) is not int or n <= 0 for n in (fps, width, height)):
         raise ValueError("positive integer fps, width and height required")
     if source not in ("leader", "mock") or not isinstance(task, str) or not task.strip():
         raise ValueError("source must be leader or mock, and task must be non-empty")
+    if binding is not None and (
+        source != "leader" or not isinstance(binding, str) or not re.fullmatch("[0-9a-f]{64}", binding)
+    ):
+        raise ValueError("invalid hardware binding")
     return dict(
         format="so101-stage-v1",
         source=source,
@@ -43,6 +50,7 @@ def _manifest(fps, width, height, task, source):
         image_key=IMAGE_KEY,
         color="RGB",
         action_semantics="sent_target",
+        **({"binding": binding} if binding is not None else {}),
     )
 
 
@@ -57,6 +65,8 @@ def _number(x):
 def _vector(values, previous=None, *, check_percent=True):
     if not isinstance(values, list) or len(values) != 6 or not all(map(_number, values)):
         raise ValueError("expected six finite joint values")
+    if check_percent and any(abs(x) > 180 for x in values[:5]):
+        raise ValueError("angle outside single-turn range")
     if check_percent and not 0 <= values[5] <= 100:
         raise ValueError("gripper outside percent range")
     if previous is not None:
@@ -92,6 +102,10 @@ def _validate(row, prev, fps, *, live=False):
             or not max(row["state_ns"], row["image_ns"]) <= start <= row["send_ns"]
         ):
             raise ValueError("send start outside the acquisition interval")
+        if live and prev:
+            previous = prev["send_start_ns"]
+            if (start - previous) * fps < 0.25e9 or (row["send_ns"] - previous) * fps > 3e9:
+                raise ValueError("invalid command cadence")
     domain, ts = row["clock_domain"], row["device_ms"]
     if domain is not None and (not isinstance(domain, str) or not domain):
         raise ValueError("invalid clock domain")
@@ -101,6 +115,20 @@ def _validate(row, prev, fps, *, live=False):
         not _number(ts) or (prev and prev["device_ms"] is not None and ts <= prev["device_ms"])
     ):
         raise ValueError("invalid or reversed device time")
+    if live:
+        from .control import Stop, wrist_check
+
+        if ts is None or not domain:
+            raise ValueError("missing D435 clock information")
+        for channel, name in (
+            ("state", "measured_wrist_tick"),
+            ("raw", "leader_wrist_tick"),
+            ("action", "goal_wrist_tick"),
+        ):
+            try:
+                wrist_check(row[channel][4], row.get(name), prev[name] if prev else None, 1)
+            except Stop as exc:
+                raise ValueError(f"invalid {name}: {exc}") from exc
 
 
 class Metrics:
@@ -138,7 +166,7 @@ def _rows(path, meta, index, metrics):
     prev = None
     with path.open(encoding="utf-8") as stream:
         for n, line in enumerate(stream):
-            row = json.loads(line)
+            row = json.loads(line, object_pairs_hook=unique_fields)
             if (row["episode_index"], row["frame_index"], row["task"]) != (index, n, meta["task"]):
                 raise ValueError(f"wrong episode, frame or task at {index}/{n}")
             _validate(row, prev, meta["fps"], live=meta["source"] == "leader")
@@ -170,9 +198,11 @@ def _frames(path, meta, index, metrics, *, decode=True):
 class Store:
     """A single-source, single-task journal. Only published episode directories count."""
 
-    def __init__(self, root: Path, *, fps: int, width: int, height: int, task: str, source: str):
+    def __init__(
+        self, root: Path, *, fps: int, width: int, height: int, task: str, source: str, binding=None
+    ):
         self.root = Path(root)
-        self.meta = _manifest(fps, width, height, task, source)
+        self.meta = _manifest(fps, width, height, task, source, binding)
         self.root.mkdir(parents=True, exist_ok=True)
         manifest = self.root / MANIFEST
         if (self.root / "meta").exists():
@@ -190,7 +220,11 @@ class Store:
     @classmethod
     def open(cls, root):
         meta = _read(Path(root) / MANIFEST)
-        return cls(root, **{key: meta[key] for key in ("fps", "width", "height", "task", "source")})
+        return cls(
+            root,
+            binding=meta.get("binding"),
+            **{key: meta[key] for key in ("fps", "width", "height", "task", "source")},
+        )
 
     def _paths(self):
         paths = sorted(self.root.glob("episode-*"))
@@ -330,6 +364,56 @@ def export_lerobot(root: Path, output: Path, *, video=False):
     return convert(Store.open(root), Path(output), video)
 
 
+def curate(root: Path, output: Path, keep: list[int]):
+    """Build a new, contiguous journal from complete reviewed episodes without filling gaps."""
+    source = Store.open(root)
+    paths = source._paths()
+    if (
+        not keep
+        or any(type(i) is not int or not 0 <= i < len(paths) for i in keep)
+        or keep != sorted(set(keep))
+    ):
+        raise ValueError("select existing episode indices in strictly increasing order")
+    if output.exists() or output.resolve().is_relative_to(root.resolve()):
+        raise ValueError("use a new output outside the original journal")
+    # Check selected data before creating any new journal. A skipped image leaves
+    # an ambiguous action window, even if each remaining state/image pair is valid.
+    selected = []
+    for index in keep:
+        metrics = Metrics()
+        frames = sum(1 for _ in _frames(paths[index], source.meta, index, metrics, decode=False))
+        if metrics.missing:
+            raise ValueError(f"camera frame gap in episode {index}")
+        commit = _read(paths[index] / "commit.json")
+        selected.append(
+            dict(source_episode=index, frames=frames, source_diagnostics_sha256=commit["sha256"])
+        )
+    meta = source.meta
+    output.parent.mkdir(parents=True, exist_ok=True)
+    draft = Path(mkdtemp(prefix=".curating-", dir=output.parent))
+    target = Store(
+        draft,
+        binding=meta.get("binding"),
+        **{k: meta[k] for k in ("fps", "width", "height", "task", "source")},
+    )
+    for entry in selected:
+        ep = target.begin()
+        try:
+            for row, rgb in source.frames(entry["source_episode"]):
+                ep.append(rgb, row)
+            ep.save()
+            entry["output_episode"] = ep.index
+        finally:
+            if not ep.published:
+                ep.discard()
+    result = target.check()
+    _write(draft / "selection.json", dict(source_episodes=len(paths), selected=selected))
+    if output.exists():
+        raise FileExistsError(output)
+    draft.rename(output)
+    return dict(result, selected=keep)
+
+
 def check(root):
     if (Path(root) / "meta/info.json").is_file():
         from .data_lerobot import inspect_dataset
@@ -346,8 +430,11 @@ def replay(root, index, out=None, show=False):
         from .data_lerobot import playback
 
         fps, width, height, frames = playback(root, index)
+        contract = root / MANIFEST
+        source = _read(contract)["source"] if contract.is_file() else "unverified"
     else:
         store = Store.open(root)
+        source = store.meta["source"]
         fps, width, height = (store.meta[k] for k in ("fps", "width", "height"))
         frames = store.frames(index)
     if out:
@@ -375,29 +462,44 @@ def replay(root, index, out=None, show=False):
         n += 1
     if show:
         window.destroy()
-    return dict(episode=index, frames=n, fps=fps)
+    return dict(source=source, episode=index, frames=n, fps=fps)
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     subs = parser.add_subparsers(dest="cmd", required=True)
-    for cmd in ("check", "replay", "export"):
-        p = subs.add_parser(cmd)
+    for cmd, help_text in (
+        ("fixture", "create three short, synthetic episodes for the offline ACT example"),
+        ("check", "validate a local journal or LeRobot v3 dataset"),
+        ("curate", "copy selected gap-free episodes to a new private journal"),
+        ("replay", "read an episode in order without sending any joint commands"),
+        ("export", "convert a journal to a new LeRobot v3 dataset"),
+    ):
+        p = subs.add_parser(cmd, help=help_text)
         p.add_argument("root", type=Path)
-        if cmd == "export":
+        if cmd in ("export", "curate"):
             p.add_argument("output", type=Path)
+        if cmd == "curate":
+            p.add_argument("--keep", type=int, nargs="+", required=True)
+        if cmd == "export":
             p.add_argument("--video", action="store_true")
         if cmd == "replay":
             p.add_argument("episode", type=int)
             p.add_argument("--out", type=Path)
             p.add_argument("--show", action="store_true")
     a = parser.parse_args(argv)
-    if a.cmd == "export":
-        result = export_lerobot(a.root, a.output, video=a.video)
-    elif a.cmd == "check":
-        result = check(a.root)
-    else:
-        result = replay(a.root, a.episode, a.out, a.show)
+    # Keep library banners separate from the machine-readable result.
+    with redirect_stdout(sys.stderr):
+        if a.cmd == "fixture":
+            result = make_fixture(a.root).check()
+        elif a.cmd == "curate":
+            result = curate(a.root, a.output, a.keep)
+        elif a.cmd == "export":
+            result = export_lerobot(a.root, a.output, video=a.video)
+        elif a.cmd == "check":
+            result = check(a.root)
+        else:
+            result = replay(a.root, a.episode, a.out, a.show)
     print(json.dumps(result, indent=2, ensure_ascii=False))
 
 

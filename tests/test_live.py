@@ -26,6 +26,8 @@ COMMON = [
 
 
 class FakeRig(Bench):
+    binding = "a" * 64
+
     def __init__(self, config, leader):
         super().__init__()
         self.has_leader = leader

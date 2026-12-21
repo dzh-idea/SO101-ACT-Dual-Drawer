@@ -60,7 +60,12 @@ def run(args, limits, task):
         from .act import Runner
 
         policy = Runner(
-            args.checkpoint, fps=rig.fps, width=rig.width, height=rig.height, device=args.device
+            args.checkpoint,
+            fps=rig.fps,
+            width=rig.width,
+            height=rig.height,
+            device=args.device,
+            binding=rig.binding,
         )
         require(policy.task == task, "task mismatch")
         # Warm up kernels on a blank observation before device access, then clear all state.
@@ -69,7 +74,13 @@ def run(args, limits, task):
     count = 1
     if recording:
         store = Store(
-            args.root, fps=rig.fps, width=rig.width, height=rig.height, task=task, source="leader"
+            args.root,
+            fps=rig.fps,
+            width=rig.width,
+            height=rig.height,
+            task=task,
+            source="leader",
+            binding=rig.binding,
         )
         count = store.remaining(total=args.total, add=args.add)
         print(f"{store.count()} valid episodes, {count} requested")
@@ -119,6 +130,7 @@ def run(args, limits, task):
                 ep.discard()
         if count:
             rig = Rig(args.hardware, leader=True)
+            require(rig.binding == store.meta["binding"], "calibration or camera binding changed")
             require(
                 (rig.fps, rig.width, rig.height)
                 == tuple(store.meta[k] for k in ("fps", "width", "height")),

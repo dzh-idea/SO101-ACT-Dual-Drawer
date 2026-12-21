@@ -181,6 +181,13 @@ def test_bad_limits(tmp_path, key, val):
         Limits.load(path)
 
 
+def test_ambiguous_joint_limit_stops_before_session(tmp_path):
+    path = tmp_path / "duplicate.json"
+    path.write_text(LIMITS.read_text().replace('"wrist_roll": 2,', '"wrist_roll": 2, "wrist_roll": 15,'))
+    with pytest.raises(ValueError, match="duplicate JSON key"):
+        Limits.load(path)
+
+
 @pytest.mark.parametrize("fault", ["readback", "stop"])
 def test_post_send_fault_excludes_label(fault, tmp_path):
     rig = Bench()
@@ -219,3 +226,19 @@ def test_separate_limits(tmp_path):
     with pytest.raises(Stop, match="disjoint"):
         s.step()
     assert len(rig.commands) == 1
+
+
+def test_out_of_range_feedback_never_enters_policy():
+    class Predictor:
+        def reset(self):
+            pass
+
+        def predict(self, rgb, state):
+            pytest.fail("Invalid feedback reached the policy")
+
+    rig = Bench()
+    rig.measured[3] = 500
+    session = loop(rig, policy=Predictor())
+    with pytest.raises(Stop, match="range"):
+        session.step()
+    assert session.closed and not rig.commands

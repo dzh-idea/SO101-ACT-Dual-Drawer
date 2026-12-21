@@ -19,6 +19,7 @@ def run(*args, capture=False):
         [sys.executable, *args],
         cwd=ROOT,
         check=True,
+        timeout=900,
         stdout=subprocess.PIPE if capture else None,
         encoding="utf-8",
     )
@@ -63,6 +64,8 @@ def main():
                 "lerobot": "0.5.1",
                 "torch": "2.9.1",
                 "torchvision": "0.24.1",
+                "datasets": "4.8.4",
+                "av": "15.1.0",
                 "feetech-servo-sdk": "1.0.0",
                 "pyrealsense2": "2.56.5.9235",
             }.items():
@@ -85,9 +88,13 @@ def main():
             raise RuntimeError("unexpected mock report")
         if run("-m", "so101_drawer.data", "check", capture, capture=True) != result:
             raise RuntimeError("recording changed")
-        run("-m", "so101_drawer.data", "replay", capture, "0")
-        run("-m", "so101_drawer", "compare", "--output", str(work / "comparison"))
-        if run("-m", "so101_drawer", "score", "reports/evaluation.template.csv", capture=True)[
+        replay = run("-m", "so101_drawer.data", "replay", capture, "0", capture=True)
+        if replay["source"] != "mock" or replay["frames"] != result["frames"]:
+            raise RuntimeError("replay changed recording source or frame count")
+        traces = run("-m", "so101_drawer", "compare", "--output", str(work / "comparison"), capture=True)
+        if traces["source"] != "synthetic only" or not 0 < traces["blocked"] < traces["wrist_samples"]:
+            raise RuntimeError("wrist test must include accepted and blocked samples")
+        if run("-m", "so101_drawer", "score", "configs/evaluation.example.csv", capture=True)[
             "attempts"
         ]:
             raise RuntimeError("assessment template must remain blank")

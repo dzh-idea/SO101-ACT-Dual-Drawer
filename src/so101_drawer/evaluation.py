@@ -1,10 +1,11 @@
 """A started trial remains in the denominator, including a failed or interrupted trial."""
 
 import csv
-import json
 import os
 from pathlib import Path
 from uuid import uuid4
+
+from .schema import read_json
 
 FIELDS = (
     "layout_id",
@@ -23,14 +24,17 @@ FLAGS = FIELDS[3:9]
 
 
 def task_description(path: Path):
-    cfg = json.loads(path.read_text(encoding="utf-8-sig"))
+    cfg = read_json(path)
     mapping, placement, closure = (cfg[k] for k in ("assignments", "placement_order", "closure_order"))
     if not (
         isinstance(mapping, dict)
         and isinstance(placement, list)
         and isinstance(closure, list)
         and len(mapping) == len(placement) == len(closure) == 2
-        and all(isinstance(x, str) and x.strip() for x in (*placement, *closure))
+        and all(
+            isinstance(x, str) and x and x == x.strip() and x.isprintable()
+            for x in (*placement, *closure, *mapping.values())
+        )
         and set(placement) == set(mapping)
         and len(set(closure)) == 2
         and set(closure) == set(mapping.values())

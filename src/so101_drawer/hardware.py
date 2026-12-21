@@ -12,7 +12,16 @@ import sys
 from tempfile import TemporaryDirectory
 from time import monotonic_ns, time_ns
 
-from .hardware_config import Mapping, arms, axes, calibration_path, camera_config, match_port, read_json
+from .hardware_config import (
+    Mapping,
+    arms,
+    axes,
+    binding,
+    calibration_path,
+    camera_config,
+    match_port,
+    read_json,
+)
 from .hardware_camera import D435, preview
 from .schema import JOINTS, UNITS
 
@@ -99,6 +108,7 @@ class Rig:
             raise ValueError("duplicated calibrations: verify independent arm identity")
         self._roles = ("follower", "leader") if leader else ("follower",)
         self._camera = camera_config(read_json(config)["camera"])
+        self.binding = binding(self._arms["follower"], self._camera)
         self.width, self.height, self.fps = (self._camera[k] for k in ("width", "height", "fps"))
         self.ranges = self._maps["follower"].ranges
         self.resolution = tuple(a.tick for a in self._maps["follower"].axes)

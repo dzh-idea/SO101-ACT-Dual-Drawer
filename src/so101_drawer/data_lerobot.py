@@ -223,7 +223,10 @@ def inspect_dataset(root, *, recording=None):
     if recording is None and (root / "diagnostics").exists():
         raise ValueError("incomplete export; recording.json not committed")
     if recording is not None:
-        meta = _manifest(**{k: recording[k] for k in ("fps", "width", "height", "task", "source")})
+        meta = _manifest(
+            binding=recording.get("binding"),
+            **{k: recording[k] for k in ("fps", "width", "height", "task", "source")},
+        )
         if (
             recording != meta
             or ds.meta.fps != meta["fps"]
