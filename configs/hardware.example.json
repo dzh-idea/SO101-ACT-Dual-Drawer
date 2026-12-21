@@ -1,0 +1,36 @@
+{
+  "leader": {
+    "type": "so101_leader",
+    "id": "so101_red_leader",
+    "port": "",
+    "match": {"serial_number": ""},
+    "calibration_dir": "calibration/leader",
+    "calibration_sha256": "",
+    "use_degrees": true,
+    "neutral_counts": [],
+    "positive_counts": [],
+    "wrist_limit_deg": null
+  },
+  "follower": {
+    "type": "so101_follower",
+    "id": "so101_yellow_follower",
+    "port": "",
+    "match": {"serial_number": ""},
+    "calibration_dir": "calibration/follower",
+    "calibration_sha256": "",
+    "use_degrees": true,
+    "neutral_counts": [],
+    "positive_counts": [],
+    "wrist_limit_deg": null
+  },
+  "camera": {
+    "type": "intelrealsense",
+    "serial_number_or_name": "",
+    "image_key": "observation.images.front",
+    "color_mode": "rgb",
+    "width": 640,
+    "height": 480,
+    "fps": 30,
+    "use_depth": false
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "source": "synthetic only",
+  "elbow_relative_deg": {
+    "3": {
+      "clip_fraction": 0.48333333333333334,
+      "max_sent_step_deg": 3.000091552385129,
+      "simulated_mae_deg": 10.837489125161756,
+      "simulated_first_t90_ms": 733.3333333333334
+    },
+    "15": {
+      "clip_fraction": 0.06666666666666667,
+      "max_sent_step_deg": 15.000000000098225,
+      "simulated_mae_deg": 2.6874999998060503,
+      "simulated_first_t90_ms": 166.66666666666666
+    }
+  },
+  "wrist_samples": 101,
+  "blocked": 13
+}

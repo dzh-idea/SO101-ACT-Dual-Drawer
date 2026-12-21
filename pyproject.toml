@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=71,<81"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "so101-drawer"
+version = "0.1.0"
+description = "SO-101 leader/follower teleoperation, synchronized capture and ACT for two drawers"
+requires-python = ">=3.12"
+readme = "README.md"
+dependencies = []
+
+[project.optional-dependencies]
+test = ["pytest==8.4.2"]
+learn = ["lerobot==0.5.1", "torch==2.9.1", "torchvision==0.24.1", "datasets==4.8.4", "pandas==2.3.3", "torchcodec==0.9.1; sys_platform == 'linux'"]
+hardware = ["lerobot[feetech,intelrealsense]==0.5.1", "feetech-servo-sdk==1.0.0", "pyrealsense2==2.56.5.9235"]
+
+[project.scripts]
+drawer = "so101_drawer.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+# Avoid swapping the native stderr handle under PyAV/libx264 on Windows.
+addopts = "--capture=sys"
+testpaths = ["tests"]
+pythonpath = ["src"]
+markers = ["integration: uses the pinned LeRobot or optional hardware libraries offline"]
+
+[tool.ruff]
+line-length = 105

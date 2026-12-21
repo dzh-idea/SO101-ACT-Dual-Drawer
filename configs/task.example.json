@@ -1,0 +1,5 @@
+{
+  "assignments": {"object_A": "drawer_A", "object_B": "drawer_B"},
+  "placement_order": ["object_A", "object_B"],
+  "closure_order": ["drawer_A", "drawer_B"]
+}
