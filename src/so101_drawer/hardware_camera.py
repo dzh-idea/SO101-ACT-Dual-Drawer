@@ -64,7 +64,7 @@ class D435:
                 if rgb.shape != (self.cfg["height"], self.cfg["width"], 3) or rgb.dtype != np.uint8:
                     raise RuntimeError("RGB8 shape or dtype changed")
                 device_ms = color.get_timestamp()
-                if not math.isfinite(device_ms):
+                if not math.isfinite(device_ms) or device_ms < 0:
                     raise ValueError("invalid camera timestamp")
                 sample = (
                     rgb.tobytes(),
@@ -77,14 +77,30 @@ class D435:
                 if self.cfg["use_depth"]:
                     depth = np.asanyarray(frames.get_depth_frame().get_data()).copy()
                 with self.changed:
-                    if self.latest and sample[1] <= self.latest[0][1]:
-                        raise RuntimeError("duplicate or reversed D435 frame")
+                    if self.latest:
+                        previous = self.latest[0]
+                        if (
+                            sample[1] <= previous[1]
+                            or sample[3] <= previous[3]
+                            or sample[4] != previous[4]
+                        ):
+                            raise RuntimeError("duplicate or reversed D435 frame or clock change")
                     self.latest = (sample, depth)
                     self.changed.notify_all()
         except Exception as exc:
             with self.changed:
                 self.error = exc
                 self.changed.notify_all()
+
+    def check_health(self):
+        """Reject even a previously delivered sample once the reader reports failure."""
+        with self.changed:
+            if (
+                self.stop.is_set()
+                or self.error is not None
+                or (hasattr(self, "thread") and not self.thread.is_alive())
+            ):
+                raise RuntimeError("D435 receiver stopped") from self.error
 
     def read(self, timeout=0.5):
         with self.changed:
@@ -94,8 +110,7 @@ class D435:
                 or (self.latest and self.latest[0][1] != self.last_id),
                 timeout=timeout,
             )
-            if self.stop.is_set() or self.error:
-                raise RuntimeError("D435 receiver stopped") from self.error
+            self.check_health()
             if not ready:
                 raise TimeoutError("no new D435 frame")
             self.last_id = self.latest[0][1]

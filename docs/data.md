@@ -55,6 +55,20 @@ Check the joint names, units, camera views and meaning of each action against th
 
 On Windows, keep the project's `--capture=sys` pytest setting when exercising H.264. It leaves native video-library file handles intact. Run [the image and video round-trip tests](../tests/test_data_lerobot.py) before switching decoding libraries or upgrading torchvision.
 
+### Check the gripper convention
+
+In this project, a fully closed gripper reads 0 and fully open reads 100. The other five channels use degrees. A value of 1 could mean one percent, fully open on a fractional scale, or one encoder count. Verify both state and action definitions against the original recorder.
+
+For an external v3 copy without a project manifest, choose **one** of these read-only checks after confirming the source convention. Both features must name the same six joints in project order, ending in `gripper.pos`. The tick endpoints below are examples. Supply the closed and open readings from that recording's calibration.
+
+```bash
+python -m so101_drawer.data check private/transfer --gripper-unit percent
+python -m so101_drawer.data check private/transfer --gripper-unit fraction
+python -m so101_drawer.data check private/transfer --gripper-unit ticks --closed-count 850 --open-count 2850
+```
+
+The report gives separate state and action ranges in percent. A fraction is multiplied by 100. Counts use `100 × (count − closed) / (open − closed)`. The audit accepts either orientation with integer endpoints in 0–4095 separated by at least 100 counts. It rejects out-of-range values, fractional ticks and overrides of project recordings. An audit never rewrites samples, verifies the claimed units or makes a transfer eligible for deployment. If the two channels use different scales or their meaning is uncertain, omit the flag and keep the transfer unverified.
+
 ## Curate complete episodes
 
 Review every candidate episode before training. For example, after inspecting the first four demonstrations, the following command keeps episodes 0, 2 and 3 in a new journal. Select your own indices in increasing order.
@@ -64,13 +78,14 @@ python -m so101_drawer.data curate private/capture private/reviewed --keep 0 2 3
 python -m so101_drawer.data check private/reviewed
 ```
 
-The command refuses duplicate indices, gaps in camera frame numbers within a selected episode, invalid timestamps, corrupt images and existing destinations. It copies whole demonstrations, renumbers them from zero and writes `selection.json` with source indices and diagnostic hashes. The original journal remains intact. Keep an independent record of excluded episodes and reasons. Curating training data must never remove attempted trials from the evaluation table.
+The command rejects duplicate indices, gaps in frame numbers or sampling intervals, invalid timestamps, corrupt images and existing destinations. It copies whole demonstrations, renumbers them from zero and writes `selection.json` with source indices and diagnostic hashes. The original journal remains intact. Keep an independent record of excluded episodes and reasons. Curating training data must never remove attempted trials from the evaluation table.
 
 ## Reading the timing report
 
 - The host uses one monotonic clock. Record the device timestamp, frame number and clock domain with the same RGB frame. Host and device clocks have different epochs.
 - `frame_age_ms` measures `send_ns - image_ns`. `pair_skew_ms` measures `abs(state_ns - image_ns)`. Both use host times converted to milliseconds and nearest-rank p50, p95 and maximum. These measure software timing. Camera exposure and physical sampling may have additional offsets.
 - Repeated or reversed frame numbers, reversed host timestamps, a state sampled before the image, invalid send times, changing camera domains and non-increasing device timestamps cause rejection. `skipped_camera_numbers` counts gaps, including jumps to a newer frame. The reader never interpolates missing examples.
-- The offline quality screen rejects a frame age or skew above three nominal periods. Its adjacent state and action thresholds are 45° on arm joints and 50 percentage points on the gripper. The [controller limits](../configs/control.example.json) are separate. `changed_targets` counts all discrepancies between request and accepted goal, including rounding.
+- `estimated_missing_slots` also considers host and device intervals separately. Each interval is rounded to the nearest nominal period, with a half period rounded up. The largest gap from the two clocks and the frame counter is counted once. At 30 Hz, a 50 ms interval flags one missed slot even with consecutive IDs. This conservative rule can also flag host scheduling jitter. `episodes_with_gaps` lists the affected episodes. Both curation and training reject those episodes.
+- The offline quality screen rejects a frame age or skew above three nominal periods. For project recordings its adjacent state and action thresholds are 45° on arm joints and 50 percentage points on the gripper. The [controller limits](../configs/control.example.json) are separate. `changed_targets` counts all discrepancies between request and accepted goal, including rounding.
 
 The upstream LeRobot v3 timestamp is the frame index divided by the nominal rate. A standalone v3 transfer without this project's host diagnostics returns `unassessable_without_host_timestamps` and `unknown` action semantics. Verify the original command convention before using older recordings. Use matching upstream tools on a separate copy for older formats. The checker requests local data only. Set `HF_DATASETS_CACHE` to a short writable private directory if necessary.

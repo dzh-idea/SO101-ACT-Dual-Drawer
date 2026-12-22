@@ -19,6 +19,8 @@ learn = [
     "torchcodec==0.9.1; sys_platform == 'linux'",
     "datasets==4.8.4",
     "pandas==2.3.3",
+    "pyarrow==26.0.1",
+    "pillow==13.0.0",
     "numpy==2.2.6",
     "av==15.1.0",
     "draccus==0.10.0",

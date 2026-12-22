@@ -92,7 +92,7 @@ def run(root, recording, validation, runner, limits, trace, hardware=None):
         raise ValueError("Keep traces outside the dataset")
     trace.parent.mkdir(parents=True, exist_ok=True)
     maximum = [0.0] * len(JOINTS)
-    frames = limited = 0
+    frames = limited = gap_resets = 0
     with trace.open("x", encoding="utf-8") as out:
         for index in validation:
             rows = _diagnostics(root, recording, Metrics(), index)
@@ -136,6 +136,9 @@ def run(root, recording, validation, runner, limits, trace, hardware=None):
                         guarded_target=result["action"],
                         limited=changed,
                     )
+                    if "policy_reset_after_gap" in result:
+                        gap_resets += 1
+                        record["policy_reset_after_gap"] = result["policy_reset_after_gap"]
                     print(json.dumps(record, allow_nan=False), file=out)
                     frames += 1
                     limited += changed
@@ -150,6 +153,7 @@ def run(root, recording, validation, runner, limits, trace, hardware=None):
         episodes=validation,
         frames=frames,
         limited_frames=limited,
+        policy_resets_after_gap=gap_resets,
         joints=list(JOINTS),
         units=list(UNITS),
         max_command_step=maximum,

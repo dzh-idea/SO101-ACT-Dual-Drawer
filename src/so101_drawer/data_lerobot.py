@@ -6,6 +6,7 @@ import hashlib
 import math
 import os
 import shutil
+from dataclasses import dataclass
 from importlib.metadata import version
 
 from .data import DIAGNOSTICS, MANIFEST, Metrics, _manifest, _read, _rows, _vector, _write
@@ -13,6 +14,38 @@ from .schema import IMAGE_KEY, JOINTS
 
 STATE = "observation.state"
 ACTION = "action"
+
+
+@dataclass(frozen=True)
+class GripperScale:
+    """An explicit, read-only interpretation of an external recording's last column."""
+
+    unit: str
+    closed: int | None = None
+    opened: int | None = None
+
+    def __post_init__(self):
+        if self.unit == "ticks":
+            if (
+                not all(type(c) is int and 0 <= c <= 4095 for c in (self.closed, self.opened))
+                or abs(self.opened - self.closed) < 100
+            ):
+                raise ValueError("ticks require two calibrated endpoints at least 100 counts apart")
+        elif self.unit not in ("fraction", "percent") or (self.closed, self.opened) != (None, None):
+            raise ValueError("use percent, fraction or ticks with calibrated endpoints")
+
+    def percent(self, value):
+        if type(value) not in (int, float) or not math.isfinite(value):
+            raise ValueError("invalid gripper value")
+        if self.unit == "ticks":
+            if not float(value).is_integer():
+                raise ValueError("expected integer gripper ticks")
+            result = 100 * (value - self.closed) / (self.opened - self.closed)
+        else:
+            result = value * 100 if self.unit == "fraction" else value
+        if not 0 <= result <= 100:
+            raise ValueError("gripper outside specified input range")
+        return result
 
 
 def _library():
@@ -213,7 +246,7 @@ def _video_index(ds):
     return dict(files=files, intervals=intervals)
 
 
-def inspect_dataset(root, *, recording=None):
+def inspect_dataset(root, *, recording=None, gripper=None):
     import numpy as np
 
     ds = _open(root)
@@ -222,6 +255,11 @@ def inspect_dataset(root, *, recording=None):
         recording = _read(root / MANIFEST)
     if recording is None and (root / "diagnostics").exists():
         raise ValueError("incomplete export; recording.json not committed")
+    if gripper and recording:
+        raise ValueError("cannot override gripper units in a project recording")
+    named = all(ds.features[k].get("names") == [j + ".pos" for j in JOINTS] for k in (STATE, ACTION))
+    if gripper and not named:
+        raise ValueError("confirm SO-101 joint order and gripper.pos in both features")
     if recording is not None:
         meta = _manifest(
             binding=recording.get("binding"),
@@ -232,7 +270,7 @@ def inspect_dataset(root, *, recording=None):
             or ds.meta.fps != meta["fps"]
             or list(ds.meta.camera_keys) != [IMAGE_KEY]
             or _shape(ds.features[IMAGE_KEY]) != (3, meta["height"], meta["width"])
-            or any(ds.features[k]["names"] != [j + ".pos" for j in JOINTS] for k in (STATE, ACTION))
+            or not named
         ):
             raise ValueError("inconsistent dataset contract")
         if ds.meta.video_keys:
@@ -243,6 +281,7 @@ def inspect_dataset(root, *, recording=None):
             elif _read(index_file) != video_index:
                 raise ValueError("video file content or episode interval mismatch")
     metrics = Metrics()
+    ranges = {}
     count = 0
     video_end = {}
     for i in range(ds.meta.total_episodes):
@@ -262,7 +301,14 @@ def inspect_dataset(root, *, recording=None):
         rows = _diagnostics(root, recording, metrics, i) if recording else [None] * ep["length"]
         for j, ((actual, rgb), diag) in enumerate(zip(_episode(ds, i), rows, strict=True)):
             for k in ("state", "action"):
-                _vector(actual[k], prev[k] if prev else None, check_percent=bool(recording))
+                # Unknown source units cannot support degree or percentage-point jump tests.
+                _vector(
+                    actual[k], prev[k] if recording and prev else None, check_percent=bool(recording)
+                )
+                if gripper:
+                    pct = gripper.percent(actual[k][-1])
+                    low, high = ranges.get(k, (pct, pct))
+                    ranges[k] = [min(low, pct), max(high, pct)]
                 if diag and not np.array_equal(actual[k], np.asarray(diag[k], dtype=np.float32)):
                     raise ValueError(f"{k} disagrees with diagnostics at {i}/{j}")
             if diag and diag["task"] != actual["task"]:
@@ -277,6 +323,7 @@ def inspect_dataset(root, *, recording=None):
         video_keys=list(ds.meta.video_keys),
         action_semantics=recording["action_semantics"] if recording else "unknown",
         source=recording["source"] if recording else "unverified",
+        **(dict(gripper_input=gripper.unit, gripper_percent_range=ranges) if gripper else {}),
         **(metrics.summary() if recording else dict(sync="unassessable_without_host_timestamps")),
     )
 

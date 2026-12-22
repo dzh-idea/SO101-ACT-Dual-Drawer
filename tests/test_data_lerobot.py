@@ -113,3 +113,12 @@ def test_actual_dataset_after_clipping(tmp_path, video, dirname):
         info = check(old)
         assert info["sync"] == "unassessable_without_host_timestamps"
         assert info["action_semantics"] == "unknown"
+        from so101_drawer.data_lerobot import GripperScale
+
+        checked = check(old, gripper=GripperScale("percent"))
+        assert checked["gripper_percent_range"] == {"state": [50, 50], "action": [50, 50]}
+        assert checked["source"] == "unverified" and checked["action_semantics"] == "unknown"
+        with pytest.raises(ValueError, match="specified input"):
+            check(old, gripper=GripperScale("fraction"))
+        with pytest.raises(ValueError, match="override"):
+            check(out, gripper=GripperScale("percent"))

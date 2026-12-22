@@ -157,6 +157,8 @@ def test_real_act_cpu_smoke(monkeypatch):
         for invalid in (0, -1, True, 2):
             with pytest.raises(ValueError, match="checkpoint step"):
                 _load(checkpoint, dict(manifest, step=invalid), "cpu")
+        with pytest.raises(ValueError, match="architecture"):
+            _load(checkpoint, dict(manifest, plan=dict(manifest["plan"], tiny=False)), "cpu")
         assert math.isfinite(read_json(tmp_path / "train" / "metrics.jsonl")["loss"])
         kwargs = dict(fps=30, width=64, height=64, device="cpu")
         with pytest.raises(ValueError, match="Synthetic"):
@@ -186,6 +188,16 @@ def test_real_act_cpu_smoke(monkeypatch):
         assert not runner.policy._action_queue
 
         second = train(data, tmp_path / "resume", replace(plan, steps=2), resume=checkpoint)
+        from so101_drawer.act import inspect_checkpoint
+
+        report = inspect_checkpoint(data, second)
+        assert report["step"] == 2 and report["source"] == "mock"
+        assert report["training_files_verified"] and report["timing_digest_verified"]
+        assert report["robot_commands"] == 0 and report["episodes_with_gaps"] == []
+        cursor = checkpoint / "training_state/training_step.json"
+        cursor.write_text('{"step": 8}')
+        with pytest.raises(ValueError, match="training state integrity"):
+            inspect_checkpoint(data, checkpoint)
         assert read_json(second / "manifest.json")["step"] == 2
         assert math.isfinite(read_json(tmp_path / "resume" / "metrics.jsonl")["loss"])
         assert infer(data, second, 1, 2)["recorded_target"][2] == pytest.approx(5)

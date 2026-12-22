@@ -78,6 +78,6 @@ The script decodes the 1280 × 720 and 640 × 480 AV1 streams together with thei
 | Outputs | Six finite values for every frame, zero commands to a robot |
 | Per-channel RMSE in original source coordinates | 1.696, 2.165, 2.691, 2.204, 1.208, 0.008 |
 
-The error is an in-dataset comparison. It does not estimate generalization or physical success. The external policy has a different action convention and camera arrangement. Its last channel falls outside this project's allowed gripper interval on 184 frames. The script cannot produce a deployment checkpoint, and the output must stay separate from robot commands.
+The error is an in-dataset comparison. It does not estimate generalization or physical success. The recorded gripper target is zero throughout the episode. Of 244 predictions, 184 fall slightly below zero. The script reports their unmodified range in `gripper_diagnostic`. The source names the channel `gripper.pos` but does not establish a physical scale. A small error against a constant label cannot demonstrate gripper control. This two-camera policy stays separate from the single-camera deployment path.
 
 [Licenses and sources](../THIRD_PARTY_NOTICES.md) · [Hardware validation](workstation.md)

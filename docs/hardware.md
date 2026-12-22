@@ -91,7 +91,7 @@ The first command prints the configured follower ranges and rejects the unbound 
 
 The [adapter](../src/so101_drawer/hardware.py) verifies USB identity, bus response, servo models, calibration, position mode and torque state. It checks for a fresh measurement before each write. Its separate jump check is 20° or 20 percentage points relative to both measured and previously sent positions. The [controller](../src/so101_drawer/control.py) imposes the tighter configured bounds.
 
-Commands go to raw goal registers. The adapter reads back goals and torque, since a group write alone does not confirm every servo. If all motors remain unpowered after a verified first goal, it explicitly enables torque after another deadline check. The serial write timeout is 100 ms. Readback adds latency and must be measured on site.
+Commands go to raw goal registers. The adapter reads back goals and torque, since a group write alone does not confirm every servo. If all motors remain unpowered after a verified first goal, it explicitly enables torque after another deadline check. It checks the D435 receiver before each goal or torque-enable write and again after readback. The [fault tests](../tests/test_hardware.py) inject a receiver failure during each phase on a virtual bus. The serial write timeout is 100 ms. Readback adds latency and must be measured on site.
 
 A fault or stop request after a write may leave a command on the bus. Treat the arm as potentially moving. The session latches off, excludes the failed frame and attempts torque release after a write. There is no automatic motion retry, homing or reconnection. Check the independent stop and actual arm position before any fresh confirmation.
 

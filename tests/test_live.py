@@ -106,3 +106,29 @@ def test_deploy_fault_is_counted_before_prediction(monkeypatch, rigs):
     assert rigs[0].shutdown and not rigs[0].has_leader and not rigs[0].commands
     log = next(Path("private/logs").glob("*.jsonl"))
     assert json.loads(log.read_text().splitlines()[-1])["fault"] == "injected"
+
+
+def test_stop_during_startup_prevents_attempt_and_first_goal(monkeypatch, rigs):
+    class TestRunner:
+        task = task_description(TASK)
+
+        def __init__(self, *args, **kwargs):
+            self.calls = []
+
+        def reset(self):
+            self.calls.clear()
+
+        def predict(self, rgb, state):
+            self.calls.append(rgb[0])
+            return state
+
+    def stop_during_setup(self):
+        Path("private/STOP").touch()
+        return self
+
+    monkeypatch.setattr(act, "Runner", TestRunner)
+    monkeypatch.setattr(FakeRig, "__enter__", stop_during_setup)
+    with pytest.raises(Stop, match="stop requested during device startup"):
+        main(["deploy", *COMMON, "--live", "--layout", "L1", "--checkpoint", "dummy"])
+    assert not Path("private/attempts.csv").exists()
+    assert rigs[0].shutdown and not rigs[0].commands

@@ -158,3 +158,5 @@ def test_guarded_act_cli(temporal, capsys):
         out.write(b"\n")
     with pytest.raises(ValueError, match="timing digest"):
         act.main(argv)
+    with pytest.raises(ValueError, match="timing digest"):
+        act.evaluate(data, cp)

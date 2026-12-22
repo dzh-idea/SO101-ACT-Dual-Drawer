@@ -1,6 +1,7 @@
 """Local LeRobot ACT training, checkpoint loading and observation-only inference."""
 
 import argparse
+import hashlib
 import json
 import os
 import sys
@@ -21,7 +22,7 @@ from .act_contract import (
     timing_version,
     validate_contract,
 )
-from .schema import IMAGE_KEY, JOINTS, UNITS
+from .schema import IMAGE_KEY, JOINTS, UNITS, capture_time, missing_slots
 
 
 def _runtime(device):
@@ -101,10 +102,8 @@ def _features(recording):
     return inputs, {ACTION: PolicyFeature(FeatureType.ACTION, (len(JOINTS),))}
 
 
-def _create(plan, recording, stats):
+def _configuration(plan, recording, device):
     from lerobot.policies.act.configuration_act import ACTConfig
-    from lerobot.policies.act.modeling_act import ACTPolicy
-    from lerobot.policies.act.processor_act import make_act_pre_post_processors
 
     inputs, outputs = _features(recording)
     small = (
@@ -119,8 +118,8 @@ def _create(plan, recording, stats):
         if plan.tiny
         else {}
     )
-    cfg = ACTConfig(
-        device=plan.device,
+    return ACTConfig(
+        device=device,
         push_to_hub=False,
         pretrained_backbone_weights=None,
         input_features=inputs,
@@ -132,6 +131,13 @@ def _create(plan, recording, stats):
         optimizer_lr_backbone=plan.learning_rate,
         **small,
     )
+
+
+def _create(plan, recording, stats):
+    from lerobot.policies.act.modeling_act import ACTPolicy
+    from lerobot.policies.act.processor_act import make_act_pre_post_processors
+
+    cfg = _configuration(plan, recording, plan.device)
     policy = ACTPolicy(cfg).to(plan.device)
     return policy, *make_act_pre_post_processors(cfg, dataset_stats=stats)
 
@@ -228,13 +234,8 @@ def _load(checkpoint, manifest, device):
     plan = Plan(**manifest["plan"])
     if type(manifest.get("step")) is not int or not 1 <= manifest["step"] <= plan.steps:
         raise ValueError("Invalid ACT checkpoint step")
-    if (
-        (cfg.input_features, cfg.output_features) != _features(manifest["recording"])
-        or cfg.chunk_size != plan.chunk_size
-        or cfg.n_action_steps != plan.n_action_steps
-        or cfg.temporal_ensemble_coeff != plan.temporal_ensemble_coeff
-    ):
-        raise ValueError("ACT input/output or chunk configuration mismatch")
+    if cfg != _configuration(plan, manifest["recording"], device):
+        raise ValueError("ACT architecture, features or training plan mismatch")
     pre, post = _processors(directory, cfg)
     policy = ACTPolicy.from_pretrained(directory, config=cfg, local_files_only=True, strict=True)
     if any(not torch.isfinite(t).all() for t in policy.state_dict().values() if t.is_floating_point()):
@@ -260,6 +261,22 @@ def _save(run, step, manifest, components, optimizer):
     return path
 
 
+def _check_training_state(checkpoint, manifest):
+    folder = checkpoint / "training_state"
+    required = {
+        "training_step.json",
+        "optimizer_param_groups.json",
+        "optimizer_state.safetensors",
+        "rng_state.safetensors",
+    }
+    files = _hashes(folder)
+    if not required.issubset(files) or manifest["training_files"] != files:
+        raise ValueError("Check training state integrity")
+    step = read_json(folder / "training_step.json")["step"]
+    if type(step) is not int or step != manifest["step"]:
+        raise ValueError("Mismatched optimizer step")
+
+
 def train(root: Path, run: Path, plan: Plan, *, resume: Path | None = None) -> Path:
     recording, episodes = read_dataset(root)
     if plan.tiny and recording["source"] != "mock":
@@ -270,7 +287,12 @@ def train(root: Path, run: Path, plan: Plan, *, resume: Path | None = None) -> P
     # rows, camera clips or verified command journals were truncated/swapped.
     from .data_lerobot import inspect_dataset
 
-    inspect_dataset(root)
+    report = inspect_dataset(root)
+    if report["episodes_with_gaps"]:
+        raise ValueError(
+            f"Camera gap in episodes {report['episodes_with_gaps']}. "
+            "Curate complete episodes before training action chunks."
+        )
     torch = _runtime(plan.device)
     from lerobot.utils.random_utils import set_seed
     from lerobot.utils.train_utils import load_training_state
@@ -296,8 +318,9 @@ def train(root: Path, run: Path, plan: Plan, *, resume: Path | None = None) -> P
                 value = dict(value, steps=old[key]["steps"])
             if old[key] != value:
                 raise ValueError(f"Cannot resume: {key} changed")
-        if old["step"] >= plan.steps or old["training_files"] != _hashes(resume / "training_state"):
-            raise ValueError("Check target step and training state integrity")
+        if old["step"] >= plan.steps:
+            raise ValueError("Check target step")
+        _check_training_state(resume, old)
         components = _load(resume, old, plan.device)
         manifest["resumed_from_step"] = old["step"]
 
@@ -389,20 +412,38 @@ class Runner:
     def predict(self, rgb: bytes, state: list[float]) -> list[float]:
         import torch
 
+        from .data import _vector
+
         try:
             with torch.inference_mode():
+                _vector(state)
                 joints = torch.tensor(state, dtype=torch.float32)
-                if joints.shape != (len(JOINTS),) or not joints.isfinite().all():
-                    raise ValueError("Invalid joint state")
                 if not isinstance(rgb, bytes) or len(rgb) != self.height * self.width * 3:
                     raise ValueError("Expected packed RGB8 bytes")
                 frame = torch.frombuffer(bytearray(rgb), dtype=torch.uint8)
                 frame = frame.view(self.height, self.width, 3).permute(2, 0, 1).float() / 255
                 batch = self.pre({IMAGE_KEY: frame, STATE: joints})
-                action = self.post(self.policy.select_action(batch))
-                if action.shape != (1, len(JOINTS)) or not action.isfinite().all():
-                    raise ValueError("Invalid ACT action")
-                return action[0].tolist()
+                # LeRobot 0.5.1 stores normalized actions. Inspect new entries
+                # together in physical units before releasing even the first one.
+                refill = not getattr(self.policy, "_action_queue", None)
+                first = self.policy.select_action(batch)
+                pending = ()
+                if hasattr(self.policy, "temporal_ensembler"):
+                    pending = self.policy.temporal_ensembler.ensembled_actions.unbind(dim=1)
+                elif refill:
+                    pending = tuple(self.policy._action_queue)
+                selected = (first, *pending)
+                if any(
+                    item.shape != (1, len(JOINTS)) or not item.is_floating_point() for item in selected
+                ):
+                    raise ValueError("Invalid ACT action shape or dtype")
+                actions = self.post(torch.cat(selected, dim=0))
+                if actions.shape != (len(selected), len(JOINTS)) or not actions.is_floating_point():
+                    raise ValueError("Invalid ACT postprocessor output")
+                values = actions.tolist()
+                for action in values:
+                    _vector(action)
+                return values[0]
         except BaseException:
             self.reset()
             raise
@@ -423,12 +464,15 @@ def _predictions(root, runner, recording, episode, last=None):
     """Chronological, reset at each episode. Share the deployment action queue."""
     import torch
 
-    from .data import _vector
+    from .data import Metrics, _vector
+    from .data_lerobot import _diagnostics
 
     runner.reset()
     ds = _dataset(root, [episode], 1, recording["fps"])
     if not len(ds) or (last is not None and not 0 <= last < len(ds)):
         raise IndexError("Empty episode or unknown frame")
+    rows = _diagnostics(root, recording, Metrics(), episode)
+    previous = None
     for i in range(len(ds) if last is None else last + 1):
         sample = ds[i]
         if (sample["episode_index"].item(), sample["frame_index"].item()) != (episode, i) or sample[
@@ -448,6 +492,20 @@ def _predictions(root, runner, recording, episode, last=None):
         _vector(state)
         _vector(target)
         rgb = (image.permute(1, 2, 0) * 255).round().byte().numpy().tobytes()
+        row = next(rows, None)
+        if row is None or any(
+            torch.tensor(row[k], dtype=torch.float32).tolist() != values
+            for k, values in (("state", state), ("action", target))
+        ):
+            raise ValueError("Replayed data and capture diagnostics disagree")
+        if not ds.meta.video_keys and hashlib.sha256(rgb).hexdigest() != row["rgb_sha256"]:
+            raise ValueError("Replayed RGB and capture diagnostics disagree")
+        current = capture_time(row)
+        if previous and missing_slots(previous, current, recording["fps"]):
+            runner.reset()
+        previous = current
+        if i == len(ds) - 1 and next(rows, None) is not None:
+            raise ValueError("Extra capture diagnostics")
         yield runner.predict(rgb, state), target
 
 
@@ -482,9 +540,36 @@ def holdout(root: Path, checkpoint: Path, *, require_timing=False):
         raise ValueError("Validation split or recording contract mismatch")
     if data_version(root) != manifest["data_sha256"]:
         raise ValueError("Holdout data_sha256 differs from training")
-    if require_timing and manifest.get("timing_sha256") != timing_version(root):
+    if (require_timing or "timing_sha256" in manifest) and manifest.get(
+        "timing_sha256"
+    ) != timing_version(root):
         raise ValueError("No matching timing digest for a clocked replay")
     return recording, split["validation"]
+
+
+def inspect_checkpoint(root: Path, checkpoint: Path):
+    """Validate a transferred project pair on CPU without starting or resuming training."""
+    from .data_lerobot import inspect_dataset
+
+    recording, validation = holdout(root, checkpoint)
+    report = inspect_dataset(root)
+    manifest = read_json(checkpoint / "manifest.json")
+    _offline_runner(checkpoint, recording, "cpu")
+    training = (checkpoint / "training_state").exists()
+    if training:
+        _check_training_state(checkpoint, manifest)
+    return dict(
+        source=recording["source"],
+        episodes=report["episodes"],
+        frames=report["frames"],
+        episodes_with_gaps=report["episodes_with_gaps"],
+        validation_episodes=validation,
+        step=manifest["step"],
+        timing_digest_verified="timing_sha256" in manifest,
+        training_files_verified=training,
+        model_sha256=manifest["model_files"]["model.safetensors"],
+        robot_commands=0,
+    )
 
 
 def evaluate(root: Path, checkpoint: Path, device="cpu"):
@@ -523,7 +608,7 @@ def evaluate(root: Path, checkpoint: Path, device="cpu"):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="operation", required=True)
-    for command in ("train", "resume", "infer", "evaluate", "dry-run"):
+    for command in ("train", "resume", "infer", "evaluate", "dry-run", "inspect"):
         p = commands.add_parser(command)
         p.add_argument("dataset", type=Path)
         if command != "train":
@@ -534,7 +619,7 @@ def main(argv=None):
             p.add_argument("--config", type=Path, required=True)
         elif command == "resume":
             p.add_argument("--steps", type=int, required=True, help="Total optimizer steps")
-        else:
+        elif command != "inspect":
             p.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
             if command == "infer":
                 p.add_argument("--episode", type=int, default=0)
@@ -548,10 +633,12 @@ def main(argv=None):
                     "--hardware", type=Path, help="Local calibration files only for physical recordings"
                 )
     args = parser.parse_args(argv)
-    if args.operation in ("evaluate", "infer", "dry-run"):
+    if args.operation in ("evaluate", "infer", "dry-run", "inspect"):
         # LeRobot prints a checkpoint banner. Keep stdout a single JSON value.
         with redirect_stdout(sys.stderr):
-            if args.operation == "dry-run":
+            if args.operation == "inspect":
+                result = inspect_checkpoint(args.dataset, args.checkpoint)
+            elif args.operation == "dry-run":
                 from .replay_control import run
 
                 recording, validation = holdout(args.dataset, args.checkpoint, require_timing=True)

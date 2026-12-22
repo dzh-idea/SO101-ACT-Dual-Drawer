@@ -316,6 +316,47 @@ def test_expired_camera_budget_latches_before_waiting(stand):
         assert not rig._active and not any(bus.raw["Torque_Enable"].values())
 
 
+@pytest.mark.parametrize(
+    "failure", ["before_goal", "stop", "Goal_Position", "Torque_Enable", "next_goal"]
+)
+def test_receiver_failure_between_sample_and_bus_readback(stand, failure, monkeypatch):
+    rig, bus = stand
+    monkeypatch.setattr(hw, "monotonic_ns", lambda: 1_000_000_000)
+    with rig:
+        if failure == "next_goal":
+            rig.send(rig.state()[0])
+            bus.calls.clear()
+        goal = rig.state()[0]
+        if failure == "stop":
+            rig._reader.stop.set()
+        elif failure in ("before_goal", "next_goal"):
+            rig._reader.error = ConnectionError("mock receiver failed during inference")
+        else:
+            write = bus.sync_write
+
+            def fail_after_write(key, values, *, normalize):
+                write(key, values, normalize=normalize)
+                if key == failure and any(values.values()):
+                    rig._reader.error = ConnectionError("mock receiver failed during transmission")
+
+            bus.sync_write = fail_after_write
+        with pytest.raises(RuntimeError, match="D435 receiver stopped"):
+            rig.send(goal)
+        assert not rig._active and not any(bus.raw["Torque_Enable"].values())
+        assert (
+            bus.calls
+            == {
+                "stop": [],
+                "before_goal": [],
+                "next_goal": ["Torque_Enable"],
+                "Goal_Position": ["Goal_Position", "Torque_Enable"],
+                "Torque_Enable": ["Goal_Position", "Torque_Enable", "Torque_Enable"],
+            }[failure]
+        )
+        with pytest.raises(RuntimeError, match="faulted"):
+            rig.send(goal)
+
+
 def test_atomic_frame(local):
     camera = D435(hw.read_json(local)["camera"])
     sample = (b"\x01\x02\x03", 2, 777, 12.3, "hardware_clock")
@@ -323,6 +364,13 @@ def test_atomic_frame(local):
     assert camera.read()[0] == sample
     with pytest.raises(TimeoutError):
         camera.read(timeout=0)
+
+
+def test_silent_receiver_exit_is_a_fault(local):
+    camera = D435(hw.read_json(local)["camera"])
+    camera.thread = SimpleNamespace(is_alive=lambda: False)
+    with pytest.raises(RuntimeError, match="receiver stopped"):
+        camera.check_health()
 
 
 def test_closed_camera_never_returns_cached_frame(local):

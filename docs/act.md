@@ -33,6 +33,7 @@ The loop uses one device, full precision, LeRobot's ACT CVAE, a randomly initial
 ## Resume, inspect and evaluate
 
 ```bash
+python -m so101_drawer.act inspect private/export runs/drawer-a/checkpoints/010000
 python -m so101_drawer.act resume private/export runs/drawer-a/checkpoints/010000 runs/drawer-b --steps 12000
 python -m so101_drawer.act infer private/export runs/drawer-a/checkpoints/010000 --episode 0 --frame 0 --device cpu
 python -m so101_drawer.act evaluate private/export runs/drawer-a/checkpoints/010000 --device cpu
@@ -47,7 +48,20 @@ python -m so101_drawer.act evaluate private/export runs/drawer-a/checkpoints/010
 | `training_state/` | Optimizer, random state and step for resuming |
 | `metrics.jsonl` at the run root | Loss and component metrics for each update |
 
-Use trusted local checkpoints only. File hashes detect accidental changes. They cannot establish a model's origin. An incomplete directory is unsuitable for resume or deployment.
+Use trusted local checkpoints only. File hashes detect accidental changes. They cannot establish a model's origin.
+
+### Loading a transferred checkpoint
+
+Keep the original files read-only. Use a working copy of the dataset and the numbered checkpoint directory, including `manifest.json`. Point the `inspect` command at that directory, one level above `pretrained_model/`. It checks the split and data fingerprints, decodes the episodes, reconstructs the expected architecture from the training plan and loads the model and paired processors on CPU. No robot or camera is opened.
+
+| Result | Next step |
+| --- | --- |
+| `training_files_verified` is true | The saved optimizer, random state and step files passed integrity checks. Use `resume` with the same training environment and a higher total step count. |
+| `training_files_verified` is false | The training state directory is absent. Restrict the copy to inference and evaluation. A partial or changed training state raises an error. |
+| `timing_digest_verified` is false | The checkpoint predates the timing digest. The controller replay needs a checkpoint bound to verified capture timing. |
+| `episodes_with_gaps` is nonempty | Review the corresponding recordings. Keep complete episodes in a new journal before starting a new training run. |
+
+Use `infer` to replay a selected prefix in order. It checks the observation and target against the capture journal and discards old predictions at time gaps. Use `evaluate` for the exact held-out data. For independent recordings, keep the task and capture contract fixed and report the input set separately.
 
 `infer` replays observations from the start of the chosen episode through the requested frame, preserving the action queue. It rejects invalid pixels and malformed joint targets before prediction. The output includes the recording source, channel names, units, prediction and recorded target. `evaluate` checks the exact training dataset fingerprint and split, resets the policy per holdout episode, and computes per-channel MAE and RMSE against recorded goals. Error units are degrees or gripper percentage points. The wrist uses absolute single-turn differences. Each command writes a JSON result to standard output. Model messages go to standard error.
 
@@ -61,6 +75,8 @@ python -m so101_drawer.act dry-run private/export runs/drawer-a/checkpoints/0100
 
 The controller replays the holdout in order on its original host clock. It uses recorded state and frame timing, the saved policy, the control limits and a simulated goal register. The trace contains the raw prediction, recorded label, permissible interval and simulated target at each frame. Any failure stops the run and leaves the partial trace for diagnosis. The replay requires the training data and timing digests. Synthetic runs reject hardware configurations. Physical recordings require matching calibration and camera bindings.
 
-A small imitation error on recorded observations alone cannot establish closed-loop task success. The physical runner checks the camera geometry, task, frequency, normalization, model files, hardware binding and source before enabling devices. During control, a skipped camera frame clears the action queue or temporal ensemble before the next prediction. A fault ends the session. See the [trial protocol](workstation.md).
+A small imitation error on recorded observations alone cannot establish closed-loop task success. The physical runner checks the camera geometry, task, frequency, normalization, model files, hardware binding and source before enabling devices. The runner checks newly queued targets and updated ensemble predictions after denormalization. Nonfinite values, angles outside ±180° or a gripper outside 0–100% clear pending actions and raise an error. The controller applies tighter per-arm bounds to each target.
+
+Within the control deadline, a missing camera slot clears the queue or ensemble and the policy starts a new chunk from the current observation. An expired interval or other fault ends the session. The [trial protocol](workstation.md) requires a new confirmation after investigation.
 
 For earlier LeRobot checkpoints, retain their original environment, processors, statistics, camera setup, action convention and joint order. Inspect them offline in their matching runtime. Never fabricate a manifest or relabel synthetic samples to bypass the deployment checks.

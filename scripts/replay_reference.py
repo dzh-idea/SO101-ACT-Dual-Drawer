@@ -114,6 +114,8 @@ def predict(root):
     records = pq.read_table(root / TABLE).to_pylist()
     if not records or info["codebase_version"] != "v2.1":
         raise ValueError("Expected a v2.1 recording")
+    if any(info["features"][key]["names"][-1] != "gripper.pos" for key in (STATE, "action")):
+        raise ValueError("Unexpected source gripper channel")
     with ExitStack() as stack, torch.inference_mode():
         sources = [stack.enter_context(av.open(str(root / VIDEO.format(view)))) for view in VIEWS]
         streams = [source.decode(video=0) for source in sources]
@@ -150,9 +152,14 @@ def replay(root, trace):
 
     torch.set_num_threads(min(2, torch.get_num_threads()))
     errors = [0.0] * 6
+    gripper, labels = [], []
     trace.parent.mkdir(parents=True, exist_ok=True)
     with trace.open("x", encoding="utf-8") as out:
         for count, row in enumerate(predict(root), 1):
+            if len(row["recorded"]) != 6 or not all(map(math.isfinite, row["recorded"])):
+                raise ValueError("Invalid source action label")
+            gripper.append(row["prediction"][-1])
+            labels.append(row["recorded"][-1])
             print(json.dumps(row, allow_nan=False), file=out)
             for j, (a, b) in enumerate(zip(row["prediction"], row["recorded"], strict=True)):
                 errors[j] += (a - b) ** 2
@@ -167,6 +174,12 @@ def replay(root, trace):
         comparison="third-party single-drawer training data replay",
         units="source action coordinates",
         rmse=[math.sqrt(e / count) for e in errors],
+        gripper_diagnostic=dict(
+            recorded_range=[min(labels), max(labels)],
+            predicted_range=[min(gripper), max(gripper)],
+            outside_numeric_interval_0_100=sum(not 0 <= value <= 100 for value in gripper),
+            units_verified=False,
+        ),
         robot_commands=0,
         task_success=None,
     )

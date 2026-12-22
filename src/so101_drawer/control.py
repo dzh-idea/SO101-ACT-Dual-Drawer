@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from time import monotonic_ns
 
-from .schema import JOINTS, UNITS, read_json
+from .schema import JOINTS, UNITS, missing_slots, read_json
 
 
 class Stop(RuntimeError):
@@ -106,6 +106,8 @@ class Session:
             "invalid calibration ranges",
         )
         require(all(x > 0 for x in vector(self.rig.resolution, "resolution")), "invalid resolution")
+        lo, hi = self.rig.ranges[-1]
+        require(0 <= lo < hi <= 100, "invalid gripper percent calibration")
 
     def close(self):
         if not self.closed:
@@ -137,9 +139,11 @@ class Session:
             type(number) is int and number >= 0 and type(image_ns) is int and image_ns >= 0,
             "invalid camera metadata",
         )
-        require(device_ms is None or finite(device_ms), "invalid device time")
+        require(device_ms is None or (finite(device_ms) and device_ms >= 0), "invalid device time")
         require(
-            domain is None or (isinstance(domain, str) and bool(domain.strip())), "invalid clock domain"
+            (device_ms is None and domain is None)
+            or (device_ms is not None and isinstance(domain, str) and bool(domain.strip())),
+            "invalid clock domain",
         )
         if self.previous_frame:
             n, ts, ms, dom = self.previous_frame
@@ -153,16 +157,22 @@ class Session:
                 ),
                 "repeated/reversed frame or clock change",
             )
-            if self.policy is not None and number != n + 1:
-                # Never play a queued target for a camera frame we did not observe.
+            require(
+                image_ns - ts <= c.period and (ms is None or (device_ms - ms) * 1e6 <= c.period),
+                "camera interval exceeds control deadline",
+            )
+            gap = missing_slots((n, ts, ms), (number, image_ns, device_ms), c.fps)
+            if self.policy is not None and gap:
+                # Both queued actions and temporal ensemble state depend on contiguous samples.
                 self.policy.reset()
-                row["policy_reset_after_gap"] = number - n - 1
+                row["policy_reset_after_gap"] = gap
         row.update(frame_number=number, image_ns=image_ns, device_ms=device_ms, clock_domain=domain)
         state, tick = hw.state()
         state_ns = self.clock()
         state = vector(state, "state")
         row.update(state=state, state_ns=state_ns, measured_wrist_tick=tick)
         require(0 <= state_ns - image_ns <= c.pair, "stale or mispaired RGB")
+        require(self.last_ns is None or state_ns - self.last_ns <= c.period, "control timeout")
         wrist_check(state[4], tick, self.measured_tick, c.margin)
         for i, (low, high) in enumerate(hw.ranges):
             require(low - 1e-7 <= state[i] <= high + 1e-7, f"{JOINTS[i]} outside calibrated range")

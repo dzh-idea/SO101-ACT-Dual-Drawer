@@ -1,12 +1,12 @@
 # Learning a two-drawer task with SO-101 and ACT
 
-One SO-101 arm places two objects in separate drawers and pushes both drawers closed in sequence. During demonstrations, an operator moves a second arm as the leader. During autonomous trials, the follower takes its commands from an Action Chunking with Transformers (ACT) policy that sees a RealSense D435 color image and six joint positions.
+Can one arm learn to put two objects in separate drawers and push both drawers closed in order? We taught an SO-101 follower by moving a second arm as the leader. At deployment, an Action Chunking with Transformers (ACT) policy used a RealSense D435 color image, five joint angles and the gripper opening to predict the next sequence of targets.
 
-**My role.** I co-led the two-person project at the Robotics Innovation Center, Beijing University of Chemical Technology. I worked on calibration, joint-space teleoperation, synchronized recording, ACT training and deployment. I tuned the command limits and tested wrist wraparound offline.
+**My contributions.** I co-led the two-person project at the Robotics Innovation Center, Beijing University of Chemical Technology. I calibrated the arms, integrated the D435 with LeRobot, built the synchronized recording pipeline and trained and deployed ACT. I tuned joint command limits during teleoperation and tested wrist wraparound offline.
 
-**Original hardware experiment · November–December 2026.** We collected 120 synchronized demonstrations, trained ACT on an RTX 4090 and completed the full task in **9 of 10 trials**, one per starting arrangement. The original policy, recordings, calibration and trial logs are private. This repository reconstructs the software and provides separate, reproducible CPU experiments.
+**Historical hardware experiments · November–December 2026.** We collected 120 demonstrations and trained on an RTX 4090. The robot completed **9 of 10 trials**, one per initial arrangement. The original data, policy, calibration and trial logs are unavailable for this release. The CPU experiments below exercise the reconstructed software.
 
-[Run the controller](#quick-start) · [Train and replay ACT](docs/replay.md) · [Hardware setup](docs/hardware.md) · [Trial protocol](docs/workstation.md) · [中文指南](README.zh-CN.md)
+[Quick start](#quick-start) · [Animated replay](docs/replay.md) · [Hardware setup](docs/hardware.md) · [Trial protocol](docs/workstation.md) · [Engineering portfolio](https://github.com/dzh-idea)
 
 ## Which action should ACT learn?
 
@@ -42,7 +42,7 @@ drawer doctor
 python scripts/verify.py --full
 ```
 
-If PowerShell blocks activation, skip that line and call `.\.venv\Scripts\python.exe` and `.\.venv\Scripts\drawer.exe` directly for subsequent commands.
+If PowerShell blocks activation, skip that line and call `.\.venv\Scripts\python.exe` and `.\.venv\Scripts\drawer.exe` directly. For example, run `.\.venv\Scripts\python.exe scripts/verify.py --full`.
 
 This checks LeRobot 0.5.1, PyTorch 2.9.1, dataset conversion, checkpoint loading, action queues, temporal ensembling and the control loop. It imports the SDK bindings without opening a camera or bus. [The offline workflow](.github/workflows/offline.yml) runs base checks on Linux and the full CPU suite on Windows.
 
@@ -55,6 +55,7 @@ $env:HF_DATASETS_CACHE = ".cache/ds"
 drawer simulate private/demo --episodes 8 --frames 24
 python -m so101_drawer.data export private/demo private/v3
 python -m so101_drawer.act train private/v3 private/act --config configs/act.replay.example.json
+python -m so101_drawer.act inspect private/v3 private/act/checkpoints/000064
 python -m so101_drawer.act dry-run private/v3 private/act/checkpoints/000064 --limits configs/control.example.json --trace private/early.jsonl
 ```
 
@@ -84,17 +85,18 @@ flowchart TD
     C -->|Dry run only| T["Simulated commands and trace"]
 ```
 
-A session uses either the leader or ACT. Dry runs substitute recorded observations and an in-memory command sink for the devices. Live control uses calibrated joint angles in degrees and gripper opening in percent. A discontinuity, stale sample or failed write verification stops the session.
+A session uses either the leader or ACT. Dry runs replay recorded observations, simulate the writes and save a per-frame trace. The controller uses degrees for the five arm joints and percent open for the gripper. A missing sampling interval clears pending ACT actions. A missed deadline, receiver failure or failed goal readback ends the session.
 
-## What the software experiments show
+## Current software validation
 
 | Experiment | Observation | Scope |
 | --- | --- | --- |
-| [Controller and ACT](docs/replay.md) | On the same 24 frames, the elbow prediction RMSE fell from 15.40° at update 64 to 1.93° at update 512. | Synthetic controller traces, with one of eight episodes held out. |
-| [Public checkpoint replay](docs/replay.md#external-single-drawer-reference) | A separate trained ACT model produced six finite outputs for each of 244 paired two-camera observations. | A third-party single-drawer training episode. Its camera layout and units differ from this bench. |
+| [Simulation results](docs/replay.md) | Elbow prediction RMSE fell from 15.40° at update 64 to 1.93° at update 512. | The same 24 frames from one of eight synthetic episodes, held out from training. |
+| [Offline replay](docs/replay.md#external-single-drawer-reference) | A separate trained ACT model produced six finite outputs for each of 244 paired two-camera observations. | One training episode from a public single-drawer dataset. The camera layout differs and the gripper units are unverified. |
+| [Fault injection](tests/test_continuity.py) | A gap in either clock invalidates the current action chunk, even when frame numbers remain consecutive. | Simulated host and camera clocks, with separate tests for queue and temporal ensemble faults. |
 | [Wrist and command limits](docs/replay.md#command-limits) | Forward and reverse wrap, abrupt changes and boundary jitter trigger a latched stop. | Software fault injection and simulated encoder counts. |
 
-The next hardware check is to verify the camera pose, servo calibration and control timing together before collecting new demonstrations. Physical success requires both placements and both closures in order, without intervention.
+**Hardware validation pending.** This release has issued zero physical commands in testing. The next bench checks are camera pose, servo calibration, timing under load and independent stop behavior. A successful [trial](docs/workstation.md#autonomous-trials) requires both placements and both closures in order, without intervention.
 
 ## Engineering guide
 

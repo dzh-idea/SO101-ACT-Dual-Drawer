@@ -28,6 +28,7 @@ def _write(log, record):
 
 def _capture(args, rig, session, ep, log, path):
     with rig:
+        require(not args.stop_file.exists(), "stop requested during device startup")
         if args.mode == "deploy":
             attempt = start_attempt(args.table, args.layout, path)
             _write(log, dict(layout=args.layout, attempt=attempt))

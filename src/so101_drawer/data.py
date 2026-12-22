@@ -13,7 +13,7 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from tempfile import mkdtemp
 
-from .schema import IMAGE_KEY, JOINTS, UNITS, read_json, unique_fields
+from .schema import IMAGE_KEY, JOINTS, UNITS, capture_time, missing_slots, read_json, unique_fields
 
 MANIFEST = "recording.json"
 DIAGNOSTICS = "frames.jsonl"
@@ -107,12 +107,14 @@ def _validate(row, prev, fps, *, live=False):
             if (start - previous) * fps < 0.25e9 or (row["send_ns"] - previous) * fps > 3e9:
                 raise ValueError("invalid command cadence")
     domain, ts = row["clock_domain"], row["device_ms"]
-    if domain is not None and (not isinstance(domain, str) or not domain):
+    if (domain is None) != (ts is None) or (
+        domain is not None and (not isinstance(domain, str) or not domain.strip())
+    ):
         raise ValueError("invalid clock domain")
     if prev and (prev["clock_domain"] != domain or (prev["device_ms"] is None) != (ts is None)):
         raise ValueError("camera clock domain changed during episode")
     if ts is not None and (
-        not _number(ts) or (prev and prev["device_ms"] is not None and ts <= prev["device_ms"])
+        not _number(ts) or ts < 0 or (prev and prev["device_ms"] is not None and ts <= prev["device_ms"])
     ):
         raise ValueError("invalid or reversed device time")
     if live:
@@ -138,13 +140,18 @@ class Metrics:
         self.skew = []
         self.age = []
         self.missing = self.clipped = 0
+        self.gaps = {}
 
-    def update(self, row, prev):
+    def update(self, row, prev, fps):
         self.age.append((row["send_ns"] - row["image_ns"]) / 1e6)
         self.skew.append(abs(row["state_ns"] - row["image_ns"]) / 1e6)
         self.clipped += row["raw"] != row["action"]
         if prev:
             self.missing += row["frame_number"] - prev["frame_number"] - 1
+            gap = missing_slots(capture_time(prev), capture_time(row), fps)
+            if gap:
+                episode = row["episode_index"]
+                self.gaps[episode] = self.gaps.get(episode, 0) + gap
 
     def summary(self):
         def stats(values):
@@ -158,6 +165,8 @@ class Metrics:
             frame_age_ms=stats(self.age),
             pair_skew_ms=stats(self.skew),
             skipped_camera_numbers=self.missing,
+            estimated_missing_slots=sum(self.gaps.values()),
+            episodes_with_gaps=sorted(self.gaps),
             changed_targets=self.clipped,
         )
 
@@ -170,7 +179,7 @@ def _rows(path, meta, index, metrics):
             if (row["episode_index"], row["frame_index"], row["task"]) != (index, n, meta["task"]):
                 raise ValueError(f"wrong episode, frame or task at {index}/{n}")
             _validate(row, prev, meta["fps"], live=meta["source"] == "leader")
-            metrics.update(row, prev)
+            metrics.update(row, prev, meta["fps"])
             yield row
             prev = row
     if prev is None:
@@ -382,7 +391,7 @@ def curate(root: Path, output: Path, keep: list[int]):
     for index in keep:
         metrics = Metrics()
         frames = sum(1 for _ in _frames(paths[index], source.meta, index, metrics, decode=False))
-        if metrics.missing:
+        if metrics.gaps:
             raise ValueError(f"camera frame gap in episode {index}")
         commit = _read(paths[index] / "commit.json")
         selected.append(
@@ -414,11 +423,13 @@ def curate(root: Path, output: Path, keep: list[int]):
     return dict(result, selected=keep)
 
 
-def check(root):
+def check(root, *, gripper=None):
     if (Path(root) / "meta/info.json").is_file():
         from .data_lerobot import inspect_dataset
 
-        return inspect_dataset(Path(root))
+        return inspect_dataset(Path(root), gripper=gripper)
+    if gripper:
+        raise ValueError("gripper conversion is only for unverified LeRobot v3 copies")
     return Store.open(root).check()
 
 
@@ -477,6 +488,14 @@ def main(argv=None):
     ):
         p = subs.add_parser(cmd, help=help_text)
         p.add_argument("root", type=Path)
+        if cmd == "check":
+            p.add_argument(
+                "--gripper-unit",
+                choices=("percent", "fraction", "ticks"),
+                help="audit external v3 data only, without editing or relabeling it",
+            )
+            p.add_argument("--closed-count", type=int)
+            p.add_argument("--open-count", type=int)
         if cmd in ("export", "curate"):
             p.add_argument("output", type=Path)
         if cmd == "curate":
@@ -497,7 +516,12 @@ def main(argv=None):
         elif a.cmd == "export":
             result = export_lerobot(a.root, a.output, video=a.video)
         elif a.cmd == "check":
-            result = check(a.root)
+            scale = None
+            if any(v is not None for v in (a.gripper_unit, a.closed_count, a.open_count)):
+                from .data_lerobot import GripperScale
+
+                scale = GripperScale(a.gripper_unit, a.closed_count, a.open_count)
+            result = check(a.root, gripper=scale)
         else:
             result = replay(a.root, a.episode, a.out, a.show)
     print(json.dumps(result, indent=2, ensure_ascii=False))

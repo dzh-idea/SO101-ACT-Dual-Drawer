@@ -74,6 +74,8 @@ def test_discard_rerecord_and_resume(tmp_path):
         {"state_ns": 33_334_332},
         {"send_ns": 150_000_000},
         {"clock_domain": "changed"},
+        {"clock_domain": "   "},
+        {"device_ms": None},
         {"device_ms": 0},
         {"action": [1, 2]},
         {"raw": [float("nan")] * 6},

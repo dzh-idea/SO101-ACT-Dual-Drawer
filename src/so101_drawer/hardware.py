@@ -184,6 +184,8 @@ class Rig:
         self._cancelled, self._deadline_ns = cancelled, deadline_ns
 
     def _before_write(self):
+        # The receiver can fail while ACT or a bus transaction is running.
+        self._reader.check_health()
         now = monotonic_ns()
         if now - self._sample_ns > 2e9 / self.fps:
             raise TimeoutError("follower measurement expired before write")
@@ -219,6 +221,7 @@ class Rig:
             bus.sync_write("Torque_Enable", dict.fromkeys(JOINTS, 1), normalize=False)
         if set(_register(bus, "Torque_Enable").values()) != {1}:
             raise RuntimeError("unexpected torque state")
+        self._reader.check_health()
         if self._deadline_ns is not None and (self._cancelled() or monotonic_ns() > self._deadline_ns):
             raise TimeoutError("stopped or deadline expired during goal readback")
         self._previous = sent.copy()
