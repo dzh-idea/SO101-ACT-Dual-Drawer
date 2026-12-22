@@ -47,9 +47,12 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.12"
-      - run: python -m pip install -r requirements-windows.lock
-      - run: python -m pip install --no-deps .
-      - run: drawer doctor
-      - run: python scripts/verify.py --full
+      # Isolate the locked ACT stack from runner tools such as pipx.
+      - run: python -m venv .venv
+      - run: .\.venv\Scripts\python.exe -m pip install -r requirements-windows.lock
+      - run: .\.venv\Scripts\python.exe -m pip install --no-deps .
+      - run: .\.venv\Scripts\drawer.exe doctor
+      - run: .\.venv\Scripts\python.exe scripts/verify.py --full
         env:
-          SO101_TEST_CACHE: ${{ runner.temp }}/so101
+          # Exercise lock names in a nested Windows cache outside the checkout.
+          SO101_TEST_CACHE: ${{ runner.temp }}/so101/isolated-integration-checks/lerobot/windows-dataset-export-and-policy-replay
