@@ -59,7 +59,7 @@ python -m so101_drawer.act inspect private/v3 private/act/checkpoints/000064
 python -m so101_drawer.act dry-run private/v3 private/act/checkpoints/000064 --limits configs/control.example.json --trace private/early.jsonl
 ```
 
-Check for `"source": "mock"`, 24 held-out frames, zero robot commands and `"task_success": null`. [Resume to 512 updates](docs/replay.md) to reproduce the figure. A short checkout path helps avoid Windows path limits. Set `SO101_TEST_CACHE` to a short writable directory if needed.
+Check for `"source": "mock"`, 24 held-out frames, zero robot commands and `"task_success": null`. [Resume to 512 updates](docs/replay.md) to reproduce the figure. A short checkout path helps avoid Windows path limits. Set `SO101_TEST_CACHE` to a short writable directory if needed. On Windows the test suite checks whether the path can fit a dataset lock and a checkpoint. If necessary it uses a temporary subdirectory of `.cache` or the system temp directory. For your own training runs, choose a short output path.
 
 ## How the parts fit together
 
